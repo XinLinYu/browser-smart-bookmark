@@ -24,6 +24,7 @@ import type {
   LinkHealthRecord,
   LinkHealthTarget,
   LocaleMode,
+  PrivacyMaskEntry,
   RootTreeMap,
   SemanticCheckpointPayload,
   SemanticDedupScope,
@@ -50,6 +51,8 @@ import { db } from '../../infra/db';
 import { probeLinkHealth } from '../../infra/link-checker';
 
 export type AiSubTab = 'exact' | 'semantic' | 'recommend';
+export type WorkbenchTabKey = 'library' | 'ai' | 'health' | 'transfer' | 'settings';
+export type JobCompletionBadge = 'done' | 'error' | null;
 
 export type SemanticStage = 'idle' | 'preparing' | 'sending' | 'thinking' | 'streaming' | 'parsing';
 export type RecommendStage = 'idle' | 'generating' | 'probing';
@@ -198,12 +201,18 @@ interface WorkbenchJobsContextValue {
 
   // Nav indicators
   readonly anyAiRunning: boolean;
+  readonly semanticBadge: JobCompletionBadge;
+  readonly recBadge: JobCompletionBadge;
+  readonly aiNavBadge: JobCompletionBadge;
+  readonly healthBadge: JobCompletionBadge;
 }
 
 const WorkbenchJobsContext = createContext<WorkbenchJobsContextValue | null>(null);
 
 interface WorkbenchJobsProviderProps {
+  readonly activeTab: WorkbenchTabKey;
   readonly roots: RootTreeMap;
+  readonly privacyMasks: Record<CanonicalUrl, PrivacyMaskEntry>;
   readonly byok: ByokCredentials;
   readonly locale: LocaleMode;
   readonly onRefresh: () => Promise<void>;
@@ -211,7 +220,9 @@ interface WorkbenchJobsProviderProps {
 }
 
 export function WorkbenchJobsProvider({
+  activeTab,
   roots,
+  privacyMasks,
   byok,
   locale,
   onRefresh,
@@ -219,21 +230,46 @@ export function WorkbenchJobsProvider({
 }: WorkbenchJobsProviderProps) {
   const dict = getDict(locale);
   const resolvedLocale = resolveLocale(locale);
-  const allEntries = useMemo(() => flattenRootTrees(roots), [roots]);
+  const allEntries = useMemo(
+    () => flattenRootTrees(roots).filter((entry) => !privacyMasks[entry.bookmark.canonicalUrl]),
+    [privacyMasks, roots],
+  );
   const allFolders = useMemo(() => listAllFolders(roots, locale), [locale, roots]);
 
+  const activeTabRef = useRef(activeTab);
   const rootsRef = useRef(roots);
+  const privacyMasksRef = useRef(privacyMasks);
   const entriesRef = useRef(allEntries);
   const foldersRef = useRef(allFolders);
   const byokRef = useRef(byok);
   const localeRef = useRef(locale);
+  activeTabRef.current = activeTab;
   rootsRef.current = roots;
+  privacyMasksRef.current = privacyMasks;
   entriesRef.current = allEntries;
   foldersRef.current = allFolders;
   byokRef.current = byok;
   localeRef.current = locale;
 
   const [aiSubTab, setAiSubTab] = useState<AiSubTab>('exact');
+  const aiSubTabRef = useRef<AiSubTab>(aiSubTab);
+  aiSubTabRef.current = aiSubTab;
+
+  const [semanticBadge, setSemanticBadge] = useState<JobCompletionBadge>(null);
+  const [recBadge, setRecBadge] = useState<JobCompletionBadge>(null);
+  const [healthBadge, setHealthBadge] = useState<JobCompletionBadge>(null);
+
+  useEffect(() => {
+    if (activeTab === 'health') {
+      setHealthBadge(null);
+    }
+    if (activeTab === 'ai' && aiSubTab === 'semantic') {
+      setSemanticBadge(null);
+    }
+    if (activeTab === 'ai' && aiSubTab === 'recommend') {
+      setRecBadge(null);
+    }
+  }, [activeTab, aiSubTab]);
 
   // --- Semantic Dedup State ---
   const [semanticScope, setSemanticScopeState] = useState<SemanticDedupScope>('folder');
@@ -536,7 +572,9 @@ export function WorkbenchJobsProvider({
               ? liveEntries
               : (() => {
                   const folder = findFolderById(rootsRef.current, runFolderId);
-                  return folder ? flattenFolder(folder) : [];
+                  return folder
+                    ? flattenFolder(folder).filter((e) => !privacyMasksRef.current[e.bookmark.canonicalUrl])
+                    : [];
                 })();
 
           if (scoped.length < 2) {
@@ -567,6 +605,7 @@ export function WorkbenchJobsProvider({
         }
 
         setSemanticRunning(true);
+        setSemanticBadge(null);
         setSemanticCompletedOnce(false);
         setSemanticError(null);
         setSemanticOllamaCors(false);
@@ -664,6 +703,9 @@ export function WorkbenchJobsProvider({
           await db.jobCheckpoints.delete(SEMANTIC_CHECKPOINT_ID);
           setSemanticCheckpoint(null);
           setSemanticCompletedOnce(true);
+          if (activeTabRef.current !== 'ai' || aiSubTabRef.current !== 'semantic') {
+            setSemanticBadge('done');
+          }
         }
       } catch (err) {
         if (err instanceof OllamaCorsError) {
@@ -671,6 +713,9 @@ export function WorkbenchJobsProvider({
         }
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setSemanticError(err instanceof Error ? err.message : String(err));
+          if (activeTabRef.current !== 'ai' || aiSubTabRef.current !== 'semantic') {
+            setSemanticBadge('error');
+          }
         }
       } finally {
         semanticAbortRef.current = null;
@@ -826,7 +871,9 @@ export function WorkbenchJobsProvider({
         return;
       }
 
-      const folderEntries = flattenFolder(folder);
+      const folderEntries = flattenFolder(folder).filter(
+        (entry) => !privacyMasksRef.current[entry.bookmark.canonicalUrl],
+      );
       if (folderEntries.length === 0) {
         setRecError(runDict.aiRecFolderEmpty);
         return;
@@ -837,6 +884,7 @@ export function WorkbenchJobsProvider({
 
       recRunningRef.current = true;
       setRecRunning(true);
+      setRecBadge(null);
       setRecError(null);
       setRecOllamaCors(false);
       setRecStage('generating');
@@ -932,6 +980,9 @@ export function WorkbenchJobsProvider({
 
         if (!controller.signal.aborted) {
           setRecHasRun(true);
+          if (activeTabRef.current !== 'ai' || aiSubTabRef.current !== 'recommend') {
+            setRecBadge('done');
+          }
         }
       } catch (err) {
         if (err instanceof OllamaCorsError) {
@@ -939,6 +990,9 @@ export function WorkbenchJobsProvider({
         }
         if (!(err instanceof DOMException && err.name === 'AbortError')) {
           setRecError(err instanceof Error ? err.message : String(err));
+          if (activeTabRef.current !== 'ai' || aiSubTabRef.current !== 'recommend') {
+            setRecBadge('error');
+          }
         }
       } finally {
         recAbortRef.current = null;
@@ -1048,6 +1102,7 @@ export function WorkbenchJobsProvider({
       const initialDone = roundTargets.length - pendingTargets.length;
 
       setHealthRunning(true);
+      setHealthBadge(null);
       setHealthProgress({ done: initialDone, total: totalEligible });
 
       let cursor = 0;
@@ -1108,6 +1163,13 @@ export function WorkbenchJobsProvider({
       }
       await db.jobCheckpoints.delete(HEALTH_CHECKPOINT_ID);
       setHealthHasCheckpoint(false);
+      if (activeTabRef.current !== 'health') {
+        setHealthBadge('done');
+      }
+    } catch {
+      if (activeTabRef.current !== 'health') {
+        setHealthBadge('error');
+      }
     } finally {
       healthAbortRef.current = null;
       healthRunningRef.current = false;
@@ -1215,6 +1277,15 @@ export function WorkbenchJobsProvider({
     dismissUndoToast,
     executeUndoToast,
     anyAiRunning: semanticRunning || recRunning,
+    semanticBadge,
+    recBadge,
+    aiNavBadge:
+      semanticBadge === 'error' || recBadge === 'error'
+        ? 'error'
+        : semanticBadge === 'done' || recBadge === 'done'
+          ? 'done'
+          : null,
+    healthBadge,
   };
 
   return <WorkbenchJobsContext.Provider value={value}>{children}</WorkbenchJobsContext.Provider>;

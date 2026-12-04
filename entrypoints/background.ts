@@ -18,8 +18,12 @@ import {
   loadRootTrees,
   loadTopBarFolderItems,
   loadTopBarInitialData,
+  mergeBookmarksIntoNewFolder,
+  moveBookmarkNodeIntoFolder,
+  moveBookmarkNodeRelative,
   recordBookmarkUrlIndexRemove,
   recordBookmarkUrlIndexUpsert,
+  renameBookmarkFolder,
   scheduleBookmarkUrlIndexRebuild,
 } from '../src/infra/bookmarks-bridge';
 import {
@@ -30,6 +34,16 @@ import {
 } from '../src/infra/db';
 import { isFirefoxRuntime } from '../src/infra/favicon';
 import type { BackgroundRequest, ContentScriptEvent } from '../src/infra/messaging';
+import {
+  getPrivacyClientSummary,
+  getPrivacyMasks,
+  isPrivacyGraceCurrentlyActive,
+  maskBookmarkUrl,
+  renamePrivacyMaskAlias,
+  setupPrivacyPassword,
+  unmaskBookmarkUrl,
+  verifyPrivacyPassword,
+} from '../src/infra/privacy';
 import {
   getOrCreateClientId,
   getPreferences,
@@ -44,6 +58,43 @@ const RESTRICTED_STORE_HOSTS = new Set([
   'microsoftedge.microsoft.com',
   'addons.mozilla.org',
 ]);
+
+const AUTH_TOKEN_TTL_MS = 60_000;
+const validPrivacyAuthTokens = new Map<string, number>();
+
+function mintPrivacyAuthToken(): string {
+  const now = Date.now();
+  for (const [tok, exp] of validPrivacyAuthTokens) {
+    if (exp <= now) {
+      validPrivacyAuthTokens.delete(tok);
+    }
+  }
+  const token = crypto.randomUUID();
+  validPrivacyAuthTokens.set(token, now + AUTH_TOKEN_TTL_MS);
+  return token;
+}
+
+function consumePrivacyAuthToken(token: string | undefined): boolean {
+  if (!token) {
+    return false;
+  }
+  const exp = validPrivacyAuthTokens.get(token);
+  validPrivacyAuthTokens.delete(token);
+  return typeof exp === 'number' && exp > Date.now();
+}
+
+interface PendingWebAuthnPopup {
+  windowId: number | null;
+  readonly mode: 'register' | 'verify';
+  readonly resolve: (result: {
+    readonly ok: boolean;
+    readonly cancelled?: boolean;
+    readonly error?: string;
+    readonly authToken?: string;
+  }) => void;
+}
+
+const pendingWebAuthnPopups = new Map<string, PendingWebAuthnPopup>();
 
 function isInjectableWebUrl(rawUrl: string | undefined): boolean {
   if (!rawUrl) {
@@ -121,7 +172,11 @@ async function handleRequest(
   sender: Browser.runtime.MessageSender = {},
 ): Promise<unknown> {
   if (request.type === 'GET_TOPBAR_INITIAL_VIEW') {
-    const [preferences, siteBlocklist] = await Promise.all([getPreferences(), getSiteBlocklist()]);
+    const [preferences, siteBlocklist, privacy] = await Promise.all([
+      getPreferences(),
+      getSiteBlocklist(),
+      getPrivacyClientSummary(),
+    ]);
     const pageUrl = request.pageUrl ?? sender.tab?.url;
     const initial = await loadTopBarInitialData(pageUrl, preferences.locale);
     const firefox = isFirefoxRuntime();
@@ -135,6 +190,7 @@ async function handleRequest(
       preferences,
       siteBlocklist,
       isFirefox: firefox,
+      privacy,
     };
     return view;
   }
@@ -163,8 +219,18 @@ async function handleRequest(
       const empty: TopBarSearchResponse = { matches: [], stats: {}, favicons: {} };
       return empty;
     }
-    const [roots, allStats] = await Promise.all([loadRootTrees(), getAllUrlStatsMap()]);
-    const matches = searchBookmarks(flattenRootTrees(roots), trimmed, allStats, request.limit ?? 120);
+    const [roots, allStats, privacyMasks] = await Promise.all([
+      loadRootTrees(),
+      getAllUrlStatsMap(),
+      getPrivacyMasks(),
+    ]);
+    const matches = searchBookmarks(
+      flattenRootTrees(roots),
+      trimmed,
+      allStats,
+      request.limit ?? 120,
+      privacyMasks,
+    );
 
     const matchedStats: Record<CanonicalUrl, UrlStats> = {};
     const matchedOrigins: string[] = [];
@@ -304,6 +370,132 @@ async function handleRequest(
     return { rootSlot: folder?.rootSlot ?? 'toolbar' };
   }
 
+  if (request.type === 'GET_PRIVACY_SUMMARY') {
+    return getPrivacyClientSummary();
+  }
+
+  if (request.type === 'SETUP_PRIVACY_PASSWORD') {
+    return setupPrivacyPassword(request.password, request.authPolicy);
+  }
+
+  if (request.type === 'VERIFY_PRIVACY_PASSWORD') {
+    const ok = await verifyPrivacyPassword(request.password);
+    const summary = await getPrivacyClientSummary();
+    return {
+      ok,
+      ...(ok ? { authToken: mintPrivacyAuthToken() } : {}),
+      summary,
+    };
+  }
+
+  if (request.type === 'MASK_BOOKMARK') {
+    const prefs = await getPreferences();
+    return maskBookmarkUrl(request.canonicalUrl, prefs.locale);
+  }
+
+  if (request.type === 'RENAME_PRIVACY_MASK') {
+    return renamePrivacyMaskAlias(request.canonicalUrl, request.aliasTitle);
+  }
+
+  if (request.type === 'UNMASK_BOOKMARK') {
+    let authorized = consumePrivacyAuthToken(request.authToken);
+    if (!authorized && typeof request.password === 'string' && request.password.length > 0) {
+      authorized = await verifyPrivacyPassword(request.password);
+    }
+    if (!authorized) {
+      authorized = await isPrivacyGraceCurrentlyActive();
+    }
+    if (!authorized) {
+      return { ok: false, summary: await getPrivacyClientSummary() };
+    }
+    const summary = await unmaskBookmarkUrl(request.canonicalUrl);
+    return { ok: true, summary };
+  }
+
+  if (request.type === 'START_PRIVACY_WEBAUTHN_POPUP') {
+    const requestId = crypto.randomUUID();
+    const popupUrl = browser.runtime.getURL(
+      `/privacy-auth.html?mode=${request.mode}&requestId=${encodeURIComponent(requestId)}`,
+    );
+
+    const outcome = await new Promise<{
+      readonly ok: boolean;
+      readonly cancelled?: boolean;
+      readonly error?: string;
+      readonly authToken?: string;
+    }>((resolve) => {
+      const entry: PendingWebAuthnPopup = {
+        windowId: null,
+        mode: request.mode,
+        resolve,
+      };
+      pendingWebAuthnPopups.set(requestId, entry);
+
+      browser.windows
+        .create({
+          url: popupUrl,
+          type: 'popup',
+          width: 420,
+          height: 360,
+          focused: true,
+        })
+        .then((win) => {
+          entry.windowId = typeof win?.id === 'number' ? win.id : null;
+        })
+        .catch((err: unknown) => {
+          pendingWebAuthnPopups.delete(requestId);
+          resolve({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    });
+
+    const summary = await getPrivacyClientSummary();
+    return {
+      ...outcome,
+      summary,
+    };
+  }
+
+  if (request.type === 'COMPLETE_PRIVACY_WEBAUTHN_POPUP') {
+    const pending = pendingWebAuthnPopups.get(request.requestId);
+    if (pending) {
+      pendingWebAuthnPopups.delete(request.requestId);
+      const authToken =
+        request.ok && pending.mode === 'verify' ? mintPrivacyAuthToken() : undefined;
+      pending.resolve({
+        ok: request.ok,
+        ...(request.error ? { error: request.error } : {}),
+        ...(authToken ? { authToken } : {}),
+      });
+    }
+    return { ok: true };
+  }
+
+  if (request.type === 'MOVE_BOOKMARK_RELATIVE') {
+    const moved = await moveBookmarkNodeRelative(
+      request.draggedId,
+      request.targetId,
+      request.position,
+    );
+    return { moved };
+  }
+
+  if (request.type === 'MOVE_BOOKMARK_INTO_FOLDER') {
+    const moved = await moveBookmarkNodeIntoFolder(request.draggedId, request.targetFolderId);
+    return { moved };
+  }
+
+  if (request.type === 'MERGE_BOOKMARKS_TO_FOLDER') {
+    return mergeBookmarksIntoNewFolder(request.draggedId, request.targetId, request.defaultTitle);
+  }
+
+  if (request.type === 'RENAME_BOOKMARK_FOLDER') {
+    const renamed = await renameBookmarkFolder(request.folderId, request.title);
+    return { renamed };
+  }
+
   throw new Error('Unsupported background request');
 }
 
@@ -322,6 +514,15 @@ export default defineBackground({
 
     browser.runtime.onStartup?.addListener(() => {
       scheduleBookmarkUrlIndexRebuild(true).catch(() => undefined);
+    });
+
+    browser.windows?.onRemoved?.addListener((closedWindowId) => {
+      for (const [reqId, pending] of pendingWebAuthnPopups) {
+        if (pending.windowId === closedWindowId) {
+          pendingWebAuthnPopups.delete(reqId);
+          pending.resolve({ ok: false, cancelled: true });
+        }
+      }
     });
 
     browser.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -367,14 +568,29 @@ export default defineBackground({
           suggest([]);
           return;
         }
-        const [roots, statsMap] = await Promise.all([loadRootTrees(), getAllUrlStatsMap()]);
+        const [roots, statsMap, privacyMasks] = await Promise.all([
+          loadRootTrees(),
+          getAllUrlStatsMap(),
+          getPrivacyMasks(),
+        ]);
         const flat = flattenRootTrees(roots);
-        const matches = searchBookmarks(flat, trimmed, statsMap, 8);
+        const matches = searchBookmarks(flat, trimmed, statsMap, 8, privacyMasks);
         const firefox = isFirefoxRuntime();
 
         const suggestions = matches.map(({ entry }) => {
-          const title = entry.bookmark.title;
+          const mask = privacyMasks[entry.bookmark.canonicalUrl];
           const folder = entry.folderLabel;
+          if (mask) {
+            const title = mask.aliasTitle;
+            const description = firefox
+              ? `${title} — [${folder}]`
+              : `${escapeXml(title)} <dim>— ${escapeXml(folder)}</dim>`;
+            return {
+              content: `bsb-private:${entry.bookmark.id}`,
+              description,
+            };
+          }
+          const title = entry.bookmark.title;
           const description = firefox
             ? `${title} — [${folder}] ${entry.bookmark.url}`
             : `${escapeXml(title)} <dim>— ${escapeXml(folder)}</dim> <url>${escapeXml(entry.bookmark.url)}</url>`;
@@ -390,9 +606,24 @@ export default defineBackground({
         const trimmed = text.trim();
         let targetUrl = trimmed;
 
-        if (!/^https?:\/\//i.test(trimmed)) {
-          const [roots, statsMap] = await Promise.all([loadRootTrees(), getAllUrlStatsMap()]);
-          const matches = searchBookmarks(flattenRootTrees(roots), trimmed, statsMap, 1);
+        if (trimmed.startsWith('bsb-private:')) {
+          const bookmarkId = trimmed.slice('bsb-private:'.length);
+          const nodes = await browser.bookmarks.get(bookmarkId).catch(() => []);
+          const resolved = nodes[0]?.url;
+          if (!resolved) {
+            await openOrFocusWorkbench('library');
+            return;
+          }
+          targetUrl = resolved;
+        }
+
+        if (!trimmed.startsWith('bsb-private:') && !/^https?:\/\//i.test(trimmed)) {
+          const [roots, statsMap, privacyMasks] = await Promise.all([
+            loadRootTrees(),
+            getAllUrlStatsMap(),
+            getPrivacyMasks(),
+          ]);
+          const matches = searchBookmarks(flattenRootTrees(roots), trimmed, statsMap, 1, privacyMasks);
           const top = matches[0];
           if (!top) {
             await openOrFocusWorkbench(`library?q=${encodeURIComponent(trimmed)}`);

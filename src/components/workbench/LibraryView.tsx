@@ -1,4 +1,6 @@
 import {
+  Eye,
+  EyeOff,
   Folder as FolderIcon,
   Pencil,
   RefreshCw,
@@ -6,7 +8,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { browser } from 'wxt/browser';
 import { extractOrigin } from '../../domain/canonical-url';
 import { flattenRootTrees } from '../../domain/dedup';
@@ -20,16 +22,43 @@ import {
   type CanonicalUrl,
   type Folder,
   type Preferences,
+  type PrivacyClientSummary,
   type RootTreeMap,
   type SortMode,
   type UrlStats,
 } from '../../domain/types';
 import { getDict, getRootDisplayLabel, getSortLabel } from '../../i18n';
-import { deleteBookmarksWithSnapshot, findFolderById } from '../../infra/bookmarks-bridge';
+import {
+  deleteBookmarksWithSnapshot,
+  findFolderById,
+  mergeBookmarksIntoNewFolder,
+  moveBookmarkNodeIntoFolder,
+  moveBookmarkNodeRelative,
+  renameBookmarkFolder,
+} from '../../infra/bookmarks-bridge';
 import { db } from '../../infra/db';
 import { fetchSiteFaviconDataUrl } from '../../infra/favicon';
 import { sendBackgroundRequest } from '../../infra/messaging';
+import {
+  getPrivacyClientSummary,
+  isPlatformWebAuthnAvailable,
+  isPrivacyGraceCurrentlyActive,
+  maskBookmarkUrl,
+  registerPlatformWebAuthn,
+  renamePrivacyMaskAlias,
+  setupPrivacyPassword,
+  unmaskBookmarkUrl,
+  verifyPlatformWebAuthn,
+  verifyPrivacyPassword,
+} from '../../infra/privacy';
 import { BookmarkIcon } from '../BookmarkIcon';
+import {
+  type DragPayload,
+  type DropHintState,
+  type InlineRenameState,
+  resolveDropZone,
+} from '../FolderPanel';
+import { PrivacyAuthModal, type PrivacyAuthModalMode } from '../PrivacyAuthModal';
 import { getStaggerStyle, useAnimatedKey, usePresence, useRetainedValue } from '../motion/Presence';
 import { useWorkbenchJobs } from './WorkbenchJobsContext';
 
@@ -37,12 +66,19 @@ interface LibraryViewProps {
   readonly roots: RootTreeMap;
   readonly stats: Record<CanonicalUrl, UrlStats>;
   readonly favicons: Record<string, string>;
+  readonly privacy: PrivacyClientSummary;
   readonly isFirefox: boolean;
   readonly preferences: Preferences;
   readonly initialQuery: string;
   readonly queryVersion?: number;
   readonly onUpdatePreferences: (patch: Partial<Preferences>) => Promise<void>;
+  readonly onPrivacyChanged: (next: PrivacyClientSummary) => void;
   readonly onRefresh: () => Promise<void>;
+}
+
+interface PrivacyModalState {
+  readonly mode: PrivacyAuthModalMode;
+  readonly bookmark: Bookmark;
 }
 
 function formatDate(ts: number): string {
@@ -57,11 +93,13 @@ export function LibraryView({
   roots,
   stats,
   favicons,
+  privacy,
   isFirefox,
   preferences,
   initialQuery,
   queryVersion = 0,
   onUpdatePreferences,
+  onPrivacyChanged,
   onRefresh,
 }: LibraryViewProps) {
   const dict = getDict(preferences.locale);
@@ -71,13 +109,55 @@ export function LibraryView({
   const [selectedFolderId, setSelectedFolderId] = useState<string>(defaultFolderId);
   const [query, setQuery] = useState(initialQuery);
   const [editing, setEditing] = useState<{ id: string; title: string; url: string } | null>(null);
+  const [privacyModal, setPrivacyModal] = useState<PrivacyModalState | null>(null);
+  const [platformPinAvailable, setPlatformPinAvailable] = useState(false);
+  const [inlineRename, setInlineRename] = useState<InlineRenameState | null>(null);
+  const [dragItem, setDragItem] = useState<DragPayload | null>(null);
+  const [dropHint, setDropHint] = useState<DropHintState | null>(null);
+  const [treeDropFolderId, setTreeDropFolderId] = useState<string | null>(null);
   const [exitingIds, setExitingIds] = useState<Set<string>>(new Set());
   const [fetchingIcons, setFetchingIcons] = useState(false);
+
+  const renameInputRef = useRef<HTMLInputElement | null>(null);
+  const renameCommittingRef = useRef(false);
+  const lastFocusedRenameKeyRef = useRef<string | null>(null);
+  const dragItemRef = useRef<DragPayload | null>(null);
+  const gridScrollRef = useRef<HTMLDivElement | null>(null);
 
   const editPresence = usePresence(editing !== null, 150);
   const retainedEditing = useRetainedValue(editing, editPresence.mounted);
   const viewKey = query.trim().length > 0 ? 'search' : `folder:${selectedFolderId}:${preferences.sortMode}`;
-  const { renderedKey: displayedViewKey, state: viewMotionState } = useAnimatedKey(viewKey, 100);
+  const { renderedKey: displayedViewKey, state: viewMotionState } = useAnimatedKey(viewKey, 95);
+
+  const displayedView = useMemo(() => {
+    if (displayedViewKey === 'search') {
+      return {
+        isSearch: true as const,
+        folderId: selectedFolderId,
+        sortMode: preferences.sortMode,
+      };
+    }
+    const prefix = 'folder:';
+    const body = displayedViewKey.startsWith(prefix) ? displayedViewKey.slice(prefix.length) : '';
+    const lastColon = body.lastIndexOf(':');
+    const parsedFolderId = lastColon >= 0 ? body.slice(0, lastColon) : selectedFolderId;
+    const rawSort = lastColon >= 0 ? body.slice(lastColon + 1) : preferences.sortMode;
+    const parsedSort: SortMode =
+      rawSort === 'recency' || rawSort === 'visits' || rawSort === 'added' || rawSort === 'native'
+        ? rawSort
+        : preferences.sortMode;
+    return {
+      isSearch: false as const,
+      folderId: parsedFolderId || selectedFolderId,
+      sortMode: parsedSort,
+    };
+  }, [displayedViewKey, preferences.sortMode, selectedFolderId]);
+
+  useLayoutEffect(() => {
+    if (gridScrollRef.current) {
+      gridScrollRef.current.scrollTop = 0;
+    }
+  }, [displayedViewKey]);
 
   useEffect(() => {
     setQuery(initialQuery);
@@ -89,22 +169,48 @@ export function LibraryView({
     }
   }, [defaultFolderId, selectedFolderId]);
 
+  useEffect(() => {
+    isPlatformWebAuthnAvailable()
+      .then((ok) => setPlatformPinAvailable(ok))
+      .catch(() => setPlatformPinAvailable(false));
+  }, []);
+
+  useEffect(() => {
+    if (!inlineRename) {
+      lastFocusedRenameKeyRef.current = null;
+      return;
+    }
+    const renameKey = `${inlineRename.kind}:${inlineRename.id}`;
+    if (lastFocusedRenameKeyRef.current === renameKey) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const input = renameInputRef.current;
+      if (input) {
+        lastFocusedRenameKeyRef.current = renameKey;
+        input.focus({ preventScroll: true });
+        input.select();
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [inlineRename?.id, inlineRename?.kind, roots]);
+
   const flatEntries = useMemo(() => flattenRootTrees(roots), [roots]);
-  const selectedFolder = useMemo(
-    () => (selectedFolderId ? findFolderById(roots, selectedFolderId) : null),
-    [roots, selectedFolderId],
+  const displayedFolder = useMemo(
+    () => (displayedView.folderId ? findFolderById(roots, displayedView.folderId) : null),
+    [displayedView.folderId, roots],
   );
 
   const sortedNodes = useMemo(() => {
-    if (!selectedFolder) {
+    if (!displayedFolder) {
       return [];
     }
-    return sortFolderChildren(selectedFolder.children, preferences.sortMode, stats);
-  }, [preferences.sortMode, selectedFolder, stats]);
+    return sortFolderChildren(displayedFolder.children, displayedView.sortMode, stats);
+  }, [displayedFolder, displayedView.sortMode, stats]);
 
   const searchResults = useMemo(() => {
-    return searchBookmarks(flatEntries, query, stats, 200);
-  }, [flatEntries, query, stats]);
+    return searchBookmarks(flatEntries, query, stats, 200, privacy.masks);
+  }, [flatEntries, privacy.masks, query, stats]);
 
   const openBookmark = async (bookmark: Bookmark, background: boolean) => {
     await sendBackgroundRequest({
@@ -158,6 +264,7 @@ export function LibraryView({
       const missingOrigins = Array.from(
         new Set(
           flatEntries
+            .filter((e) => !privacy.masks[e.bookmark.canonicalUrl])
             .map((e) => extractOrigin(e.bookmark.url))
             .filter((o): o is string => o !== null && !favicons[o]),
         ),
@@ -175,20 +282,278 @@ export function LibraryView({
     }
   };
 
+  // --- Inline Rename Commit ---
+
+  const commitInlineRename = useCallback(async () => {
+    if (!inlineRename || renameCommittingRef.current) {
+      return;
+    }
+    renameCommittingRef.current = true;
+    const current = inlineRename;
+    setInlineRename(null);
+    try {
+      const trimmed = current.value.trim();
+      if (trimmed.length === 0) {
+        return;
+      }
+      if (current.kind === 'privacy' && current.canonicalUrl) {
+        const nextSummary = await renamePrivacyMaskAlias(current.canonicalUrl, trimmed);
+        onPrivacyChanged(nextSummary);
+        return;
+      }
+      if (current.kind === 'folder') {
+        await renameBookmarkFolder(current.id, trimmed);
+        await onRefresh();
+      }
+    } finally {
+      renameCommittingRef.current = false;
+    }
+  }, [inlineRename, onPrivacyChanged, onRefresh]);
+
+  const cancelInlineRename = useCallback(() => {
+    setInlineRename(null);
+  }, []);
+
+  // --- Privacy Mask Actions ---
+
+  const applyMaskAndFocus = useCallback(
+    async (bookmark: Bookmark) => {
+      const { entry, summary } = await maskBookmarkUrl(bookmark.canonicalUrl, preferences.locale);
+      onPrivacyChanged(summary);
+      setInlineRename({
+        kind: 'privacy',
+        id: bookmark.id,
+        canonicalUrl: bookmark.canonicalUrl,
+        value: entry.aliasTitle,
+      });
+    },
+    [onPrivacyChanged, preferences.locale],
+  );
+
+  const handleTogglePrivacy = async (bookmark: Bookmark) => {
+    const masked = Boolean(privacy.masks[bookmark.canonicalUrl]);
+    if (!masked) {
+      if (!privacy.configured) {
+        setPrivacyModal({ mode: 'setup', bookmark });
+        return;
+      }
+      await applyMaskAndFocus(bookmark);
+      return;
+    }
+
+    if (await isPrivacyGraceCurrentlyActive()) {
+      const summary = await unmaskBookmarkUrl(bookmark.canonicalUrl);
+      onPrivacyChanged(summary);
+      return;
+    }
+    setPrivacyModal({ mode: 'verify-unmask', bookmark });
+  };
+
+  const handleSetupPrivacyPassword = async (password: string, bindPin: boolean) => {
+    const targetBookmark = privacyModal?.bookmark;
+    let summary = await setupPrivacyPassword(password);
+    if (bindPin && platformPinAvailable) {
+      try {
+        await registerPlatformWebAuthn();
+        summary = await getPrivacyClientSummary();
+      } catch {
+        // Password setup already succeeded even if user cancelled optional PIN bind
+      }
+    }
+    onPrivacyChanged(summary);
+    setPrivacyModal(null);
+    if (targetBookmark) {
+      await applyMaskAndFocus(targetBookmark);
+    }
+  };
+
+  const handleVerifyPrivacyPassword = async (password: string): Promise<boolean> => {
+    if (!privacyModal) {
+      return false;
+    }
+    const ok = await verifyPrivacyPassword(password);
+    if (!ok) {
+      return false;
+    }
+    const summary = await unmaskBookmarkUrl(privacyModal.bookmark.canonicalUrl);
+    onPrivacyChanged(summary);
+    setPrivacyModal(null);
+    return true;
+  };
+
+  const handleTriggerSystemPin = async (): Promise<{ readonly ok: boolean; readonly error?: string }> => {
+    if (!privacyModal) {
+      return { ok: false };
+    }
+    try {
+      const ok = await verifyPlatformWebAuthn();
+      if (!ok) {
+        return { ok: false, error: dict.privacySystemPinFailed };
+      }
+      const summary = await unmaskBookmarkUrl(privacyModal.bookmark.canonicalUrl);
+      onPrivacyChanged(summary);
+      setPrivacyModal(null);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error && err.message ? err.message : dict.privacySystemPinFailed,
+      };
+    }
+  };
+
+  // --- Drag-and-Drop Handlers (ADR-0011) ---
+
+  const startDrag = useCallback((payload: DragPayload) => {
+    dragItemRef.current = payload;
+    setDragItem(payload);
+  }, []);
+
+  const clearDragState = useCallback(() => {
+    dragItemRef.current = null;
+    setDragItem(null);
+    setDropHint(null);
+    setTreeDropFolderId(null);
+  }, []);
+
+  const handleGridDragOver = (node: BookmarkTreeNode, e: React.DragEvent<HTMLElement>) => {
+    const activeDrag = dragItemRef.current;
+    if (!activeDrag || activeDrag.id === node.id) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const zone = resolveDropZone(ratio, activeDrag.kind, node.kind);
+    setDropHint({ targetId: node.id, zone, axis: 'x' });
+  };
+
+  const handleGridDrop = async (node: BookmarkTreeNode, e: React.DragEvent<HTMLElement>) => {
+    const currentDrag = dragItemRef.current;
+    clearDragState();
+    if (!currentDrag || currentDrag.id === node.id) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const zone = resolveDropZone(ratio, currentDrag.kind, node.kind);
+
+    if (zone === 'center') {
+      if (node.kind === 'folder') {
+        const moved = await moveBookmarkNodeIntoFolder(currentDrag.id, node.id);
+        if (moved) {
+          await onRefresh();
+        }
+        return;
+      }
+      if (currentDrag.kind === 'bookmark' && node.kind === 'bookmark') {
+        const created = await mergeBookmarksIntoNewFolder(
+          currentDrag.id,
+          node.id,
+          dict.dndNewFolderDefault,
+        );
+        if (created) {
+          await onRefresh();
+          setInlineRename({
+            kind: 'folder',
+            id: created.folderId,
+            value: created.title,
+          });
+        }
+        return;
+      }
+      return;
+    }
+
+    const moved = await moveBookmarkNodeRelative(currentDrag.id, node.id, zone);
+    if (!moved) {
+      return;
+    }
+    if (preferences.sortMode !== 'native') {
+      await onUpdatePreferences({ sortMode: 'native' });
+      jobs.pushUndoToast({
+        message: dict.dndSwitchedToNativeToast,
+        snapshot: null,
+      });
+    }
+    await onRefresh();
+  };
+
+  const handleTreeDrop = async (targetFolderId: string, e: React.DragEvent<HTMLElement>) => {
+    const currentDrag = dragItemRef.current;
+    clearDragState();
+    if (!currentDrag || currentDrag.id === targetFolderId) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const moved = await moveBookmarkNodeIntoFolder(currentDrag.id, targetFolderId);
+    if (moved) {
+      await onRefresh();
+    }
+  };
+
+  const getCardDropClass = (nodeId: string): string => {
+    if (!dropHint || dropHint.targetId !== nodeId) {
+      return '';
+    }
+    if (dropHint.zone === 'center') {
+      return 'bsb-drop-center';
+    }
+    return dropHint.zone === 'before' ? 'bsb-drop-before-x' : 'bsb-drop-after-x';
+  };
+
   const renderFolderTree = (folder: Folder, depth: number, displayTitle?: string) => {
     const subFolders = folder.children.filter((n): n is Folder => n.kind === 'folder');
     const active = selectedFolderId === folder.id && query.trim().length === 0;
+    const isDropTarget = treeDropFolderId === folder.id;
     return (
       <div key={folder.id}>
         <button
           type="button"
           data-active={active ? 'true' : undefined}
+          draggable={depth > 0}
+          onDragStart={(e) => {
+            if (depth === 0) {
+              return;
+            }
+            e.stopPropagation();
+            e.dataTransfer.setData('text/plain', folder.id);
+            e.dataTransfer.effectAllowed = 'move';
+            startDrag({ id: folder.id, kind: 'folder', parentId: folder.parentId });
+          }}
+          onDragOver={(e) => {
+            const activeDrag = dragItemRef.current;
+            if (!activeDrag || activeDrag.id === folder.id) {
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            setTreeDropFolderId(folder.id);
+          }}
+          onDragLeave={() => {
+            if (treeDropFolderId === folder.id) {
+              setTreeDropFolderId(null);
+            }
+          }}
+          onDrop={(e) => {
+            handleTreeDrop(folder.id, e).catch(() => undefined);
+          }}
+          onDragEnd={clearDragState}
           onClick={() => {
             setQuery('');
             setSelectedFolderId(folder.id);
           }}
           style={{ paddingLeft: `${10 + depth * 14}px` }}
-          className="bsb-tree-item w-full flex items-center justify-between gap-2 pr-2.5 py-1.5 rounded-lg text-[12.5px] cursor-pointer"
+          className={`bsb-tree-item w-full flex items-center justify-between gap-2 pr-2.5 py-1.5 rounded-lg border border-transparent text-[12.5px] cursor-pointer ${
+            isDropTarget ? 'bsb-drop-center' : ''
+          }`}
         >
           <span className="flex items-center gap-2 min-w-0">
             <FolderIcon size={14} className="shrink-0 text-[var(--bsb-accent)]" />
@@ -287,19 +652,27 @@ export function LibraryView({
           </div>
         </header>
 
-        <div className="bsb-scroll flex-1 overflow-y-auto p-6">
+        <div
+          ref={gridScrollRef}
+          style={{ scrollbarGutter: 'stable' }}
+          className="bsb-scroll flex-1 overflow-y-auto p-6"
+        >
           <div
             key={displayedViewKey}
             data-bsb-motion="view"
             data-bsb-state={viewMotionState}
             className="bsb-motion"
           >
-            {query.trim().length > 0 ? (
+            {displayedView.isSearch ? (
               searchResults.length === 0 ? (
                 <div className="py-16 text-center text-sm text-[var(--bsb-muted)]">{dict.noSearchResults}</div>
               ) : (
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
                   {searchResults.map(({ entry }, idx) => {
+                    const mask = privacy.masks[entry.bookmark.canonicalUrl];
+                    const displayTitle = mask ? mask.aliasTitle : entry.bookmark.title;
+                    const isRenamingThis =
+                      inlineRename?.kind === 'privacy' && inlineRename.id === entry.bookmark.id;
                     const visits = getTotalVisits(stats[entry.bookmark.canonicalUrl]);
                     const exiting = exitingIds.has(entry.bookmark.id);
                     return (
@@ -308,24 +681,62 @@ export function LibraryView({
                         data-bsb-motion="card"
                         data-bsb-state={exiting ? 'exiting' : 'entering'}
                         style={getStaggerStyle(idx)}
-                        className="bsb-motion bsb-library-card group rounded-xl border p-3 flex items-start gap-2.5"
+                        className="bsb-motion bsb-library-card group min-h-[88px] h-full rounded-xl border p-3 flex items-start gap-2.5"
                       >
-                        <button
-                          type="button"
-                          onClick={(e) => openBookmark(entry.bookmark, e.ctrlKey || e.metaKey)}
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={(e) => {
+                            if (isRenamingThis) {
+                              return;
+                            }
+                            openBookmark(entry.bookmark, e.ctrlKey || e.metaKey);
+                          }}
                           className="flex-1 min-w-0 flex items-start gap-2.5 text-left cursor-pointer"
                         >
                           <div className="mt-0.5">
                             <BookmarkIcon
                               url={entry.bookmark.url}
-                              title={entry.bookmark.title}
+                              title={displayTitle}
                               cachedFavicons={favicons}
                               isFirefox={isFirefox}
                               size={18}
+                              privacyMask={mask}
                             />
                           </div>
                           <div className="min-w-0 flex-1">
-                            <div className="truncate text-[13px] font-medium">{entry.bookmark.title}</div>
+                            {isRenamingThis && inlineRename ? (
+                              <input
+                                ref={renameInputRef}
+                                type="text"
+                                value={inlineRename.value}
+                                onClick={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onChange={(e) => setInlineRename({ ...inlineRename, value: e.target.value })}
+                                onBlur={() => {
+                                  commitInlineRename().catch(() => undefined);
+                                }}
+                                onKeyDown={(e) => {
+                                  e.stopPropagation();
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitInlineRename().catch(() => undefined);
+                                    return;
+                                  }
+                                  if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    cancelInlineRename();
+                                  }
+                                }}
+                                style={{
+                                  backgroundColor: 'var(--bsb-surface-subtle)',
+                                  borderColor: 'var(--bsb-accent)',
+                                }}
+                                className="w-full h-6 px-1.5 rounded border text-[13px] font-medium text-[var(--bsb-fg)] outline-none"
+                              />
+                            ) : (
+                              <div className="truncate text-[13px] font-medium">{displayTitle}</div>
+                            )}
                             <div className="truncate text-[11px] text-[var(--bsb-muted)] mt-0.5">{entry.folderLabel}</div>
                             <div className="flex items-center gap-2 mt-1 text-[11px] text-[var(--bsb-muted)] tabular-nums">
                               <span>{formatDate(entry.bookmark.dateAdded)}</span>
@@ -334,23 +745,44 @@ export function LibraryView({
                               ) : null}
                             </div>
                           </div>
-                        </button>
-                        <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition-opacity">
+                        </div>
+                        <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition-opacity shrink-0">
                           <button
                             type="button"
-                            onClick={() =>
+                            title={mask ? dict.ctxUnmarkPrivacy : dict.ctxMarkPrivacy}
+                            onClick={() => {
+                              handleTogglePrivacy(entry.bookmark).catch(() => undefined);
+                            }}
+                            className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-accent)] hover:bg-[var(--bsb-accent-soft)] cursor-pointer"
+                          >
+                            {mask ? <Eye size={13} /> : <EyeOff size={13} />}
+                          </button>
+                          <button
+                            type="button"
+                            title={mask ? dict.ctxRenamePrivacy : dict.ctxEdit}
+                            onClick={() => {
+                              if (mask) {
+                                setInlineRename({
+                                  kind: 'privacy',
+                                  id: entry.bookmark.id,
+                                  canonicalUrl: entry.bookmark.canonicalUrl,
+                                  value: mask.aliasTitle,
+                                });
+                                return;
+                              }
                               setEditing({
                                 id: entry.bookmark.id,
                                 title: entry.bookmark.title,
                                 url: entry.bookmark.url,
-                              })
-                            }
+                              });
+                            }}
                             className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] hover:bg-[var(--bsb-surface-hover)] cursor-pointer"
                           >
                             <Pencil size={13} />
                           </button>
                           <button
                             type="button"
+                            title={dict.ctxDelete}
                             onClick={() => handleDelete(entry.bookmark.id)}
                             className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
                           >
@@ -367,26 +799,132 @@ export function LibraryView({
             ) : (
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2.5">
                 {sortedNodes.map((node: BookmarkTreeNode, idx: number) => {
+                  const isDragging = dragItem?.id === node.id;
+                  const isRenamingThis = inlineRename?.id === node.id;
+                  const dropClass = getCardDropClass(node.id);
+
                   if (node.kind === 'folder') {
+                    const previewItems = sortFolderChildren(
+                      node.children,
+                      displayedView.sortMode,
+                      stats,
+                    ).slice(0, 2);
+
                     return (
-                      <button
+                      <div
                         key={node.id}
-                        type="button"
-                        onClick={() => setSelectedFolderId(node.id)}
+                        role="button"
+                        tabIndex={0}
+                        draggable={!isRenamingThis}
+                        onDragStart={(e) => {
+                          e.stopPropagation();
+                          e.dataTransfer.setData('text/plain', node.id);
+                          e.dataTransfer.effectAllowed = 'move';
+                          startDrag({ id: node.id, kind: 'folder', parentId: node.parentId });
+                        }}
+                        onDragOver={(e) => handleGridDragOver(node, e)}
+                        onDrop={(e) => {
+                          handleGridDrop(node, e).catch(() => undefined);
+                        }}
+                        onDragEnd={clearDragState}
+                        onClick={() => {
+                          if (isRenamingThis) {
+                            return;
+                          }
+                          setSelectedFolderId(node.id);
+                        }}
                         style={getStaggerStyle(idx)}
-                        className="bsb-animate-card bsb-library-folder rounded-xl border p-3 flex items-center justify-between gap-2 text-left cursor-pointer"
+                        className={`bsb-animate-card bsb-library-folder min-h-[88px] h-full rounded-xl border p-3 flex flex-col justify-between text-left cursor-pointer ${
+                          isDragging ? 'bsb-dragging' : ''
+                        } ${dropClass}`}
                       >
-                        <span className="flex items-center gap-2.5 min-w-0">
-                          <FolderIcon size={17} className="shrink-0 text-[var(--bsb-accent)]" />
-                          <span className="truncate text-[13px] font-medium">{node.title}</span>
-                        </span>
-                        <span className="text-[11.5px] text-[var(--bsb-muted)] tabular-nums shrink-0">
-                          {dict.itemsCount(node.children.length)}
-                        </span>
-                      </button>
+                        <div className="flex items-center justify-between gap-2 min-w-0">
+                          <span className="flex items-center gap-2 min-w-0 flex-1">
+                            <FolderIcon size={16} className="shrink-0 text-[var(--bsb-accent)]" />
+                            {isRenamingThis && inlineRename?.kind === 'folder' ? (
+                              <input
+                                ref={renameInputRef}
+                                type="text"
+                                value={inlineRename.value}
+                                onClick={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onChange={(e) => setInlineRename({ ...inlineRename, value: e.target.value })}
+                                onBlur={() => {
+                                  commitInlineRename().catch(() => undefined);
+                                }}
+                                onKeyDown={(e) => {
+                                  e.stopPropagation();
+                                  if (e.key === 'Enter') {
+                                    e.preventDefault();
+                                    commitInlineRename().catch(() => undefined);
+                                    return;
+                                  }
+                                  if (e.key === 'Escape') {
+                                    e.preventDefault();
+                                    cancelInlineRename();
+                                  }
+                                }}
+                                style={{
+                                  backgroundColor: 'var(--bsb-surface-solid)',
+                                  borderColor: 'var(--bsb-accent)',
+                                }}
+                                className="w-full min-w-0 h-6 px-1.5 rounded border text-[13px] font-medium text-[var(--bsb-fg)] outline-none"
+                              />
+                            ) : (
+                              <span className="truncate text-[13px] font-medium">{node.title}</span>
+                            )}
+                          </span>
+                          <span className="text-[11px] text-[var(--bsb-muted)] tabular-nums shrink-0">
+                            {dict.itemsCount(node.children.length)}
+                          </span>
+                        </div>
+
+                        {/* Fixed 2-row weakened preview matching current SortMode */}
+                        <div className="mt-2 space-y-1 min-h-[34px] flex flex-col justify-start">
+                          {previewItems.map((child) => {
+                            if (child.kind === 'folder') {
+                              return (
+                                <div
+                                  key={child.id}
+                                  className="flex items-center gap-1.5 min-w-0 h-[15px] text-[11px] text-[var(--bsb-muted)] opacity-65"
+                                >
+                                  <FolderIcon size={11} className="shrink-0 opacity-85" />
+                                  <span className="bsb-fade-tail flex-1 min-w-0 leading-[15px]">
+                                    {child.title}
+                                  </span>
+                                </div>
+                              );
+                            }
+                            const childMask = privacy.masks[child.canonicalUrl];
+                            const childTitle = childMask ? childMask.aliasTitle : child.title;
+                            return (
+                              <div
+                                key={child.id}
+                                className="flex items-center gap-1.5 min-w-0 h-[15px] text-[11px] text-[var(--bsb-muted)] opacity-65"
+                              >
+                                <span className="opacity-85 inline-flex shrink-0">
+                                  <BookmarkIcon
+                                    url={child.url}
+                                    title={childTitle}
+                                    cachedFavicons={favicons}
+                                    isFirefox={isFirefox}
+                                    size={11}
+                                    privacyMask={childMask}
+                                  />
+                                </span>
+                                <span className="bsb-fade-tail flex-1 min-w-0 leading-[15px]">
+                                  {childTitle}
+                                </span>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
                     );
                   }
 
+                  const mask = privacy.masks[node.canonicalUrl];
+                  const displayTitle = mask ? mask.aliasTitle : node.title;
                   const visits = getTotalVisits(stats[node.canonicalUrl]);
                   const exiting = exitingIds.has(node.id);
                   return (
@@ -394,26 +932,84 @@ export function LibraryView({
                       key={node.id}
                       data-bsb-motion="card"
                       data-bsb-state={exiting ? 'exiting' : 'entering'}
+                      draggable={!isRenamingThis}
+                      onDragStart={(e) => {
+                        e.stopPropagation();
+                        e.dataTransfer.setData('text/plain', node.id);
+                        e.dataTransfer.effectAllowed = 'move';
+                        startDrag({ id: node.id, kind: 'bookmark', parentId: node.parentId });
+                      }}
+                      onDragOver={(e) => handleGridDragOver(node, e)}
+                      onDrop={(e) => {
+                        handleGridDrop(node, e).catch(() => undefined);
+                      }}
+                      onDragEnd={clearDragState}
                       style={getStaggerStyle(idx)}
-                      className="bsb-motion bsb-library-card group rounded-xl border p-3 flex items-start gap-2.5"
+                      className={`bsb-motion bsb-library-card group min-h-[88px] h-full rounded-xl border p-3 flex items-start gap-2.5 ${
+                        isDragging ? 'bsb-dragging' : ''
+                      } ${dropClass}`}
                     >
-                      <button
-                        type="button"
-                        onClick={(e) => openBookmark(node, e.ctrlKey || e.metaKey)}
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={(e) => {
+                          if (isRenamingThis) {
+                            return;
+                          }
+                          openBookmark(node, e.ctrlKey || e.metaKey);
+                        }}
                         className="flex-1 min-w-0 flex items-start gap-2.5 text-left cursor-pointer"
                       >
                         <div className="mt-0.5">
                           <BookmarkIcon
                             url={node.url}
-                            title={node.title}
+                            title={displayTitle}
                             cachedFavicons={favicons}
                             isFirefox={isFirefox}
                             size={18}
+                            privacyMask={mask}
                           />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-[13px] font-medium">{node.title}</div>
-                          <div className="truncate text-[11px] font-mono text-[var(--bsb-muted)] mt-0.5">{node.url}</div>
+                          {isRenamingThis && inlineRename?.kind === 'privacy' ? (
+                            <input
+                              ref={renameInputRef}
+                              type="text"
+                              value={inlineRename.value}
+                              onClick={(e) => e.stopPropagation()}
+                              onMouseDown={(e) => e.stopPropagation()}
+                              onChange={(e) => setInlineRename({ ...inlineRename, value: e.target.value })}
+                              onBlur={() => {
+                                commitInlineRename().catch(() => undefined);
+                              }}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  commitInlineRename().catch(() => undefined);
+                                  return;
+                                }
+                                if (e.key === 'Escape') {
+                                  e.preventDefault();
+                                  cancelInlineRename();
+                                }
+                              }}
+                              style={{
+                                backgroundColor: 'var(--bsb-surface-subtle)',
+                                borderColor: 'var(--bsb-accent)',
+                              }}
+                              className="w-full h-6 px-1.5 rounded border text-[13px] font-medium text-[var(--bsb-fg)] outline-none"
+                            />
+                          ) : (
+                            <div className="truncate text-[13px] font-medium">{displayTitle}</div>
+                          )}
+                          <div className="truncate text-[11px] font-mono text-[var(--bsb-muted)] mt-0.5">
+                            {mask ? (
+                              <span className="font-sans opacity-60">{dict.privacyMaskedUrlPlaceholder}</span>
+                            ) : (
+                              node.url
+                            )}
+                          </div>
                           <div className="flex items-center gap-2 mt-1 text-[11px] text-[var(--bsb-muted)] tabular-nums">
                             <span>{formatDate(node.dateAdded)}</span>
                             {visits > 0 ? (
@@ -421,17 +1017,40 @@ export function LibraryView({
                             ) : null}
                           </div>
                         </div>
-                      </button>
-                      <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition-opacity">
+                      </div>
+                      <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 transition-opacity shrink-0">
                         <button
                           type="button"
-                          onClick={() => setEditing({ id: node.id, title: node.title, url: node.url })}
+                          title={mask ? dict.ctxUnmarkPrivacy : dict.ctxMarkPrivacy}
+                          onClick={() => {
+                            handleTogglePrivacy(node).catch(() => undefined);
+                          }}
+                          className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-accent)] hover:bg-[var(--bsb-accent-soft)] cursor-pointer"
+                        >
+                          {mask ? <Eye size={13} /> : <EyeOff size={13} />}
+                        </button>
+                        <button
+                          type="button"
+                          title={mask ? dict.ctxRenamePrivacy : dict.ctxEdit}
+                          onClick={() => {
+                            if (mask) {
+                              setInlineRename({
+                                kind: 'privacy',
+                                id: node.id,
+                                canonicalUrl: node.canonicalUrl,
+                                value: mask.aliasTitle,
+                              });
+                              return;
+                            }
+                            setEditing({ id: node.id, title: node.title, url: node.url });
+                          }}
                           className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] hover:bg-[var(--bsb-surface-hover)] cursor-pointer"
                         >
                           <Pencil size={13} />
                         </button>
                         <button
                           type="button"
+                          title={dict.ctxDelete}
                           onClick={() => handleDelete(node.id)}
                           className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
                         >
@@ -510,6 +1129,19 @@ export function LibraryView({
           </form>
         </div>
       ) : null}
+
+      {/* Privacy Password / System PIN Modal */}
+      <PrivacyAuthModal
+        open={privacyModal !== null}
+        mode={privacyModal?.mode ?? 'verify-unmask'}
+        locale={preferences.locale}
+        webAuthnBound={privacy.webAuthnBound && platformPinAvailable}
+        showBindPinOption={platformPinAvailable}
+        onSetupPassword={handleSetupPrivacyPassword}
+        onVerifyPassword={handleVerifyPrivacyPassword}
+        onTriggerSystemPin={handleTriggerSystemPin}
+        onClose={() => setPrivacyModal(null)}
+      />
     </div>
   );
 }

@@ -2,6 +2,9 @@ import { browser } from 'wxt/browser';
 import type {
   CanonicalUrl,
   Preferences,
+  PrivacyAuthPolicy,
+  PrivacyClientSummary,
+  PrivacyMaskEntry,
   RootSlot,
   TopBarFolderChildrenResponse,
   TopBarInitialView,
@@ -33,7 +36,58 @@ export type BackgroundRequest =
   | { readonly type: 'OPEN_WORKBENCH'; readonly hash?: string }
   | { readonly type: 'OPEN_WELCOME' }
   | { readonly type: 'CACHE_FAVICON'; readonly origin: string; readonly dataUrl: string }
-  | { readonly type: 'GET_ROOT_SLOT_FOR_ID'; readonly parentId: string };
+  | { readonly type: 'GET_ROOT_SLOT_FOR_ID'; readonly parentId: string }
+  | { readonly type: 'GET_PRIVACY_SUMMARY' }
+  | {
+      readonly type: 'SETUP_PRIVACY_PASSWORD';
+      readonly password: string;
+      readonly authPolicy?: PrivacyAuthPolicy;
+    }
+  | { readonly type: 'VERIFY_PRIVACY_PASSWORD'; readonly password: string }
+  | { readonly type: 'MASK_BOOKMARK'; readonly canonicalUrl: CanonicalUrl }
+  | {
+      readonly type: 'RENAME_PRIVACY_MASK';
+      readonly canonicalUrl: CanonicalUrl;
+      readonly aliasTitle: string;
+    }
+  | {
+      readonly type: 'UNMASK_BOOKMARK';
+      readonly canonicalUrl: CanonicalUrl;
+      readonly password?: string;
+      readonly authToken?: string;
+    }
+  | {
+      readonly type: 'START_PRIVACY_WEBAUTHN_POPUP';
+      readonly mode: 'register' | 'verify';
+    }
+  | {
+      readonly type: 'COMPLETE_PRIVACY_WEBAUTHN_POPUP';
+      readonly requestId: string;
+      readonly ok: boolean;
+      readonly error?: string;
+    }
+  | {
+      readonly type: 'MOVE_BOOKMARK_RELATIVE';
+      readonly draggedId: string;
+      readonly targetId: string;
+      readonly position: 'before' | 'after';
+    }
+  | {
+      readonly type: 'MOVE_BOOKMARK_INTO_FOLDER';
+      readonly draggedId: string;
+      readonly targetFolderId: string;
+    }
+  | {
+      readonly type: 'MERGE_BOOKMARKS_TO_FOLDER';
+      readonly draggedId: string;
+      readonly targetId: string;
+      readonly defaultTitle: string;
+    }
+  | {
+      readonly type: 'RENAME_BOOKMARK_FOLDER';
+      readonly folderId: string;
+      readonly title: string;
+    };
 
 export interface BackgroundResponseMap {
   GET_TOPBAR_INITIAL_VIEW: TopBarInitialView;
@@ -52,6 +106,32 @@ export interface BackgroundResponseMap {
   OPEN_WELCOME: { readonly ok: true };
   CACHE_FAVICON: { readonly ok: true };
   GET_ROOT_SLOT_FOR_ID: { readonly rootSlot: RootSlot };
+  GET_PRIVACY_SUMMARY: PrivacyClientSummary;
+  SETUP_PRIVACY_PASSWORD: PrivacyClientSummary;
+  VERIFY_PRIVACY_PASSWORD: {
+    readonly ok: boolean;
+    readonly authToken?: string;
+    readonly summary: PrivacyClientSummary;
+  };
+  MASK_BOOKMARK: { readonly entry: PrivacyMaskEntry; readonly summary: PrivacyClientSummary };
+  RENAME_PRIVACY_MASK: PrivacyClientSummary;
+  UNMASK_BOOKMARK: { readonly ok: boolean; readonly summary: PrivacyClientSummary };
+  START_PRIVACY_WEBAUTHN_POPUP: {
+    readonly ok: boolean;
+    readonly cancelled?: boolean;
+    readonly error?: string;
+    readonly authToken?: string;
+    readonly summary: PrivacyClientSummary;
+  };
+  COMPLETE_PRIVACY_WEBAUTHN_POPUP: { readonly ok: true };
+  MOVE_BOOKMARK_RELATIVE: { readonly moved: boolean };
+  MOVE_BOOKMARK_INTO_FOLDER: { readonly moved: boolean };
+  MERGE_BOOKMARKS_TO_FOLDER: {
+    readonly folderId: string;
+    readonly parentId: string;
+    readonly title: string;
+  } | null;
+  RENAME_BOOKMARK_FOLDER: { readonly renamed: boolean };
 }
 
 export type ContentScriptEvent =

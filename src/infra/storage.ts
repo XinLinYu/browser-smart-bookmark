@@ -27,6 +27,7 @@ const KEY_PREFERENCES = 'bsb_preferences';
 const KEY_BLOCKLIST = 'bsb_site_blocklist';
 const KEY_CLIENT_ID = 'bsb_client_id';
 const KEY_BYOK_SECRETS = 'bsb_byok_credentials_private';
+const KEY_ONBOARDING_NATIVE_BAR = 'bsb_onboarding_native_bar_confirmed';
 
 function clampInt(value: unknown, min: number, max: number, fallback: number): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
@@ -232,6 +233,15 @@ export async function saveByokStore(store: ByokStore): Promise<ByokStore> {
 export async function getActiveByokCredentials(locale: LocaleMode = 'auto'): Promise<ByokCredentials> {
   const store = await getByokStore(locale);
   return resolveActiveByokCredentials(store);
+}
+
+export async function getOnboardingNativeBarConfirmed(): Promise<boolean> {
+  const res = await browser.storage.local.get(KEY_ONBOARDING_NATIVE_BAR);
+  return res[KEY_ONBOARDING_NATIVE_BAR] === true;
+}
+
+export async function setOnboardingNativeBarConfirmed(confirmed: boolean): Promise<void> {
+  await browser.storage.local.set({ [KEY_ONBOARDING_NATIVE_BAR]: confirmed });
 }
 
 export function onPreferencesOrBlocklistChanged(callback: () => void): () => void {

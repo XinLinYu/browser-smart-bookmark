@@ -6,10 +6,12 @@ import {
   ExternalLink,
   Eye,
   EyeOff,
+  Fingerprint,
   KeyRound,
   Loader2,
   Plus,
   RotateCcw,
+  Shield,
   ShieldOff,
   SlidersHorizontal,
   X,
@@ -31,10 +33,24 @@ import {
   type ByokStore,
   type ModelProviderId,
   type Preferences,
+  type PrivacyAuthPolicy,
+  type PrivacyClientSummary,
   type ProviderCredentialEntry,
 } from '../../domain/types';
 import { getDict, resolveLocale } from '../../i18n';
 import { OllamaCorsError, testByokConnection } from '../../infra/ai-client';
+import {
+  changePrivacyPassword,
+  getPrivacyClientSummary,
+  isPlatformWebAuthnAvailable,
+  overwritePrivacyPasswordAfterPlatformAuth,
+  registerPlatformWebAuthn,
+  removePrivacyWebAuthnCredential,
+  resetAllPrivacyAndMasks,
+  setupPrivacyPassword,
+  updatePrivacyAuthPolicy,
+  verifyPlatformWebAuthn,
+} from '../../infra/privacy';
 import { saveByokStore, setSiteBlocklist } from '../../infra/storage';
 import { ProviderLogo } from '../ProviderLogo';
 import { Collapse, Presence, usePresence, useRetainedValue } from '../motion/Presence';
@@ -43,9 +59,12 @@ interface SettingsViewProps {
   readonly preferences: Preferences;
   readonly byokStore: ByokStore;
   readonly siteBlocklist: readonly string[];
+  readonly privacy: PrivacyClientSummary;
+  readonly isFirefox: boolean;
   readonly onUpdatePreferences: (patch: Partial<Preferences>) => Promise<void>;
   readonly onByokStoreSaved: (store: ByokStore) => void;
   readonly onBlocklistSaved: (domains: string[]) => void;
+  readonly onPrivacyChanged: (next: PrivacyClientSummary) => void;
   readonly onOpenWelcome: () => void;
 }
 
@@ -62,9 +81,12 @@ export function SettingsView({
   preferences,
   byokStore,
   siteBlocklist,
+  privacy,
+  isFirefox,
   onUpdatePreferences,
   onByokStoreSaved,
   onBlocklistSaved,
+  onPrivacyChanged,
   onOpenWelcome,
 }: SettingsViewProps) {
   const dict = getDict(preferences.locale);
@@ -89,8 +111,26 @@ export function SettingsView({
   const [newDomain, setNewDomain] = useState('');
   const [exitingDomains, setExitingDomains] = useState<Set<string>>(new Set());
   const [previewVisible, setPreviewVisible] = useState(false);
+  const [platformPinAvailable, setPlatformPinAvailable] = useState(false);
+  const [pinBusy, setPinBusy] = useState(false);
+  const [privacyPwdCurrent, setPrivacyPwdCurrent] = useState('');
+  const [privacyPwdNew, setPrivacyPwdNew] = useState('');
+  const [privacyPwdConfirm, setPrivacyPwdConfirm] = useState('');
+  const [privacyPinResetReady, setPrivacyPinResetReady] = useState(false);
+  const [privacyMsg, setPrivacyMsg] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null);
+  const [confirmingPrivacyReset, setConfirmingPrivacyReset] = useState(false);
   const previewTimerRef = useRef<number | null>(null);
   const savedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (isFirefox) {
+      setPlatformPinAvailable(false);
+      return;
+    }
+    isPlatformWebAuthnAvailable()
+      .then((ok) => setPlatformPinAvailable(ok))
+      .catch(() => setPlatformPinAvailable(false));
+  }, [isFirefox]);
 
   useEffect(() => {
     setDraftStore(byokStore);
@@ -714,6 +754,356 @@ export function SettingsView({
           </div>
         </div>
       </Presence>
+
+      {/* Privacy Mask & Password Manager */}
+      <section
+        style={{ backgroundColor: 'var(--bsb-surface-solid)', borderColor: 'var(--bsb-border)' }}
+        className="rounded-2xl border p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2 font-semibold text-[14px]">
+            <Shield size={16} className="text-[var(--bsb-accent)]" />
+            <span>{dict.privacySettingsTitle}</span>
+          </div>
+          <div className="flex items-center gap-2 text-[11.5px]">
+            <span className="text-[var(--bsb-muted)] tabular-nums">
+              {dict.privacySettingsMaskedCount(Object.keys(privacy.masks).length)}
+            </span>
+            <span
+              style={{
+                backgroundColor: privacy.configured ? 'var(--bsb-success-soft)' : 'var(--bsb-surface-subtle)',
+                color: privacy.configured ? 'var(--bsb-success)' : 'var(--bsb-muted)',
+              }}
+              className="px-2 py-0.5 rounded-full font-medium"
+            >
+              {privacy.configured
+                ? dict.privacySettingsStatusConfigured
+                : dict.privacySettingsStatusUnconfigured}
+            </span>
+          </div>
+        </div>
+
+        {privacyMsg ? (
+          <div
+            style={{
+              backgroundColor:
+                privacyMsg.tone === 'ok' ? 'var(--bsb-success-soft)' : 'var(--bsb-danger-soft)',
+              color: privacyMsg.tone === 'ok' ? 'var(--bsb-success)' : 'var(--bsb-danger)',
+            }}
+            className="rounded-xl px-3 py-2 text-[12px]"
+          >
+            {privacyMsg.text}
+          </div>
+        ) : null}
+
+        {!privacy.configured ? (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setPrivacyMsg(null);
+              const nextPwd = privacyPwdNew.trim();
+              if (nextPwd.length < 4) {
+                setPrivacyMsg({ tone: 'err', text: dict.privacyPasswordTooShort });
+                return;
+              }
+              if (nextPwd !== privacyPwdConfirm.trim()) {
+                setPrivacyMsg({ tone: 'err', text: dict.privacyPasswordMismatch });
+                return;
+              }
+              const summary = await setupPrivacyPassword(nextPwd);
+              onPrivacyChanged(summary);
+              setPrivacyPwdNew('');
+              setPrivacyPwdConfirm('');
+              setPrivacyMsg({ tone: 'ok', text: dict.settingsSavedFeedback });
+            }}
+            className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end"
+          >
+            <label className="block space-y-1 text-[12px]">
+              <span className="text-[var(--bsb-muted)]">{dict.privacyPasswordLabel}</span>
+              <input
+                type="password"
+                value={privacyPwdNew}
+                onChange={(e) => setPrivacyPwdNew(e.target.value)}
+                placeholder={dict.privacyPasswordPlaceholder}
+                style={{ backgroundColor: 'var(--bsb-surface-subtle)', borderColor: 'var(--bsb-border-strong)' }}
+                className="bsb-input w-full h-9 px-3 rounded-xl border outline-none"
+              />
+            </label>
+            <label className="block space-y-1 text-[12px]">
+              <span className="text-[var(--bsb-muted)]">{dict.privacyPasswordConfirmLabel}</span>
+              <input
+                type="password"
+                value={privacyPwdConfirm}
+                onChange={(e) => setPrivacyPwdConfirm(e.target.value)}
+                placeholder={dict.privacyPasswordPlaceholder}
+                style={{ backgroundColor: 'var(--bsb-surface-subtle)', borderColor: 'var(--bsb-border-strong)' }}
+                className="bsb-input w-full h-9 px-3 rounded-xl border outline-none"
+              />
+            </label>
+            <button
+              type="submit"
+              style={{ backgroundColor: 'var(--bsb-accent)', color: 'var(--bsb-accent-fg)' }}
+              className="bsb-btn h-9 px-4 rounded-xl text-[12.5px] font-medium cursor-pointer"
+            >
+              {dict.save}
+            </button>
+          </form>
+        ) : (
+          <div className="space-y-4 text-[12.5px]">
+            {/* Verification Frequency Policy */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <span className="font-medium text-[var(--bsb-fg)]">{dict.privacySettingsPolicyLabel}</span>
+              <div className="flex items-center gap-1.5">
+                {(
+                  [
+                    ['always', dict.privacySettingsPolicyAlways],
+                    ['grace-2m', dict.privacySettingsPolicyGrace],
+                  ] as const
+                ).map(([policy, label]) => {
+                  const active = privacy.authPolicy === policy;
+                  return (
+                    <button
+                      key={policy}
+                      type="button"
+                      onClick={async () => {
+                        const summary = await updatePrivacyAuthPolicy(policy as PrivacyAuthPolicy);
+                        onPrivacyChanged(summary);
+                      }}
+                      style={{
+                        backgroundColor: active ? 'var(--bsb-accent-soft)' : 'transparent',
+                        borderColor: active ? 'var(--bsb-accent)' : 'var(--bsb-border)',
+                        color: active ? 'var(--bsb-accent)' : 'var(--bsb-muted)',
+                      }}
+                      className="bsb-btn h-8 px-3 rounded-lg border text-[12px] font-medium cursor-pointer hover:text-[var(--bsb-fg)]"
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Windows Hello / System PIN WebAuthn Binding */}
+            <div
+              style={{ borderColor: 'var(--bsb-border)' }}
+              className="pt-3.5 border-t flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <Fingerprint size={15} className="text-[var(--bsb-accent)]" />
+                <span className="font-medium text-[var(--bsb-fg)]">{dict.privacySettingsPinLabel}</span>
+                <span className="text-[11.5px] text-[var(--bsb-muted)]">
+                  {!platformPinAvailable
+                    ? dict.privacySystemPinUnavailable
+                    : privacy.webAuthnBound
+                      ? dict.privacySettingsPinBound
+                      : dict.privacySettingsPinUnbound}
+                </span>
+              </div>
+              {platformPinAvailable ? (
+                privacy.webAuthnBound ? (
+                  <button
+                    type="button"
+                    disabled={pinBusy}
+                    onClick={async () => {
+                      setPinBusy(true);
+                      setPrivacyMsg(null);
+                      try {
+                        const summary = await removePrivacyWebAuthnCredential();
+                        onPrivacyChanged(summary);
+                      } finally {
+                        setPinBusy(false);
+                      }
+                    }}
+                    style={{ borderColor: 'var(--bsb-border-strong)' }}
+                    className="bsb-btn h-8 px-3 rounded-lg border text-[12px] text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] cursor-pointer disabled:opacity-50"
+                  >
+                    {dict.privacySettingsUnbindPin}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={pinBusy}
+                    onClick={async () => {
+                      setPinBusy(true);
+                      setPrivacyMsg(null);
+                      try {
+                        await registerPlatformWebAuthn();
+                        const summary = await getPrivacyClientSummary();
+                        onPrivacyChanged(summary);
+                        setPrivacyMsg({ tone: 'ok', text: dict.privacySettingsPinBound });
+                      } catch (err) {
+                        setPrivacyMsg({
+                          tone: 'err',
+                          text: err instanceof Error ? err.message : dict.privacySystemPinFailed,
+                        });
+                      } finally {
+                        setPinBusy(false);
+                      }
+                    }}
+                    style={{ backgroundColor: 'var(--bsb-accent-soft)', color: 'var(--bsb-accent)', borderColor: 'var(--bsb-accent)' }}
+                    className="bsb-btn h-8 px-3 rounded-lg border text-[12px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {pinBusy ? <Loader2 size={13} className="animate-spin" /> : <Fingerprint size={13} />}
+                    <span>{dict.privacySettingsBindPin}</span>
+                  </button>
+                )
+              ) : null}
+            </div>
+
+            {/* Change Master Password */}
+            <form
+              style={{ borderColor: 'var(--bsb-border)' }}
+              className="pt-3.5 border-t space-y-2.5"
+              onSubmit={async (e) => {
+                e.preventDefault();
+                setPrivacyMsg(null);
+                const nextPwd = privacyPwdNew.trim();
+                if (nextPwd.length < 4) {
+                  setPrivacyMsg({ tone: 'err', text: dict.privacyPasswordTooShort });
+                  return;
+                }
+                if (nextPwd !== privacyPwdConfirm.trim()) {
+                  setPrivacyMsg({ tone: 'err', text: dict.privacyPasswordMismatch });
+                  return;
+                }
+                if (privacyPinResetReady) {
+                  const summary = await overwritePrivacyPasswordAfterPlatformAuth(nextPwd);
+                  onPrivacyChanged(summary);
+                  setPrivacyPinResetReady(false);
+                  setPrivacyPwdCurrent('');
+                  setPrivacyPwdNew('');
+                  setPrivacyPwdConfirm('');
+                  setPrivacyMsg({ tone: 'ok', text: dict.privacySettingsPwdUpdated });
+                  return;
+                }
+                const ok = await changePrivacyPassword(privacyPwdCurrent, nextPwd);
+                if (!ok) {
+                  setPrivacyMsg({ tone: 'err', text: dict.privacyPasswordWrong });
+                  return;
+                }
+                const summary = await getPrivacyClientSummary();
+                onPrivacyChanged(summary);
+                setPrivacyPwdCurrent('');
+                setPrivacyPwdNew('');
+                setPrivacyPwdConfirm('');
+                setPrivacyMsg({ tone: 'ok', text: dict.privacySettingsPwdUpdated });
+              }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-medium text-[var(--bsb-fg)]">{dict.privacySettingsChangePwdTitle}</span>
+                {platformPinAvailable && privacy.webAuthnBound && !privacyPinResetReady ? (
+                  <button
+                    type="button"
+                    disabled={pinBusy}
+                    onClick={async () => {
+                      setPinBusy(true);
+                      setPrivacyMsg(null);
+                      try {
+                        const verified = await verifyPlatformWebAuthn();
+                        if (verified) {
+                          setPrivacyPinResetReady(true);
+                        }
+                      } catch (err) {
+                        setPrivacyMsg({
+                          tone: 'err',
+                          text: err instanceof Error ? err.message : dict.privacySystemPinFailed,
+                        });
+                      } finally {
+                        setPinBusy(false);
+                      }
+                    }}
+                    className="text-[12px] text-[var(--bsb-accent)] hover:underline cursor-pointer"
+                  >
+                    {dict.privacySettingsForgotPinReset}
+                  </button>
+                ) : null}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 items-end">
+                {!privacyPinResetReady ? (
+                  <input
+                    type="password"
+                    value={privacyPwdCurrent}
+                    onChange={(e) => setPrivacyPwdCurrent(e.target.value)}
+                    placeholder={dict.privacySettingsCurrentPwd}
+                    style={{ backgroundColor: 'var(--bsb-surface-subtle)', borderColor: 'var(--bsb-border-strong)' }}
+                    className="bsb-input h-9 px-3 rounded-xl border outline-none"
+                  />
+                ) : null}
+                <input
+                  type="password"
+                  value={privacyPwdNew}
+                  onChange={(e) => setPrivacyPwdNew(e.target.value)}
+                  placeholder={dict.privacySettingsNewPwd}
+                  style={{ backgroundColor: 'var(--bsb-surface-subtle)', borderColor: 'var(--bsb-border-strong)' }}
+                  className="bsb-input h-9 px-3 rounded-xl border outline-none"
+                />
+                <input
+                  type="password"
+                  value={privacyPwdConfirm}
+                  onChange={(e) => setPrivacyPwdConfirm(e.target.value)}
+                  placeholder={dict.privacyPasswordConfirmLabel}
+                  style={{ backgroundColor: 'var(--bsb-surface-subtle)', borderColor: 'var(--bsb-border-strong)' }}
+                  className="bsb-input h-9 px-3 rounded-xl border outline-none"
+                />
+                <button
+                  type="submit"
+                  style={{ backgroundColor: 'var(--bsb-accent)', color: 'var(--bsb-accent-fg)' }}
+                  className="bsb-btn h-9 px-3.5 rounded-xl text-[12px] font-medium cursor-pointer"
+                >
+                  {dict.privacySettingsUpdatePwdBtn}
+                </button>
+              </div>
+            </form>
+
+            {/* Destructive Local-Only Fallback Reset */}
+            <div
+              style={{ borderColor: 'var(--bsb-border)' }}
+              className="pt-3.5 border-t flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="space-y-0.5">
+                <div className="font-medium text-[var(--bsb-fg)]">{dict.privacySettingsResetTitle}</div>
+                <div className="text-[11.5px] text-[var(--bsb-muted)]">{dict.privacySettingsResetDesc}</div>
+              </div>
+              {confirmingPrivacyReset ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingPrivacyReset(false)}
+                    style={{ borderColor: 'var(--bsb-border-strong)' }}
+                    className="bsb-btn h-8 px-3 rounded-lg border text-[12px] text-[var(--bsb-muted)] cursor-pointer"
+                  >
+                    {dict.cancel}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const summary = await resetAllPrivacyAndMasks();
+                      onPrivacyChanged(summary);
+                      setConfirmingPrivacyReset(false);
+                      setPrivacyPinResetReady(false);
+                      setPrivacyMsg({ tone: 'ok', text: dict.settingsSavedFeedback });
+                    }}
+                    style={{ backgroundColor: 'var(--bsb-danger)', color: '#ffffff' }}
+                    className="bsb-btn h-8 px-3 rounded-lg text-[12px] font-medium cursor-pointer"
+                  >
+                    {dict.privacySettingsResetConfirmBtn}
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingPrivacyReset(true)}
+                  style={{ color: 'var(--bsb-danger)', borderColor: 'var(--bsb-danger)' }}
+                  className="bsb-btn h-8 px-3 rounded-lg border text-[12px] font-medium cursor-pointer hover:bg-[var(--bsb-danger-soft)]"
+                >
+                  {dict.privacySettingsResetBtn}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* SiteBlocklist Manager */}
       <section

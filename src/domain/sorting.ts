@@ -37,9 +37,10 @@ function compareBookmarks(
 }
 
 /**
- * View-layer folder sort (ADR-0001):
- * - Subfolders always stay first in native order
- * - Bookmarks follow according to the selected SortMode
+ * View-layer folder sort (ADR-0001 + ADR-0011):
+ * - In 'native' mode: folders and bookmarks mix strictly by native index
+ * - In dynamic modes ('recency' | 'visits' | 'added'): subfolders stay first in native order,
+ *   followed by bookmarks sorted by the selected dimension
  */
 export function sortFolderChildren<
   T extends Bookmark | { readonly kind: 'folder'; readonly index: number },
@@ -48,6 +49,10 @@ export function sortFolderChildren<
   sortMode: SortMode,
   statsMap: Record<CanonicalUrl, UrlStats>,
 ): readonly T[] {
+  if (sortMode === 'native') {
+    return [...children].sort((a, b) => a.index - b.index);
+  }
+
   const folders: Extract<T, { readonly kind: 'folder' }>[] = [];
   const bookmarks: Bookmark[] = [];
 

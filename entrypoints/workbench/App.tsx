@@ -1,7 +1,9 @@
 import {
   Activity,
+  AlertCircle,
   ArrowLeftRight,
   BookOpen,
+  CheckCircle2,
   LayoutGrid,
   Settings,
   ShieldAlert,
@@ -17,8 +19,10 @@ import { LinkHealthView } from '../../src/components/workbench/LinkHealthView';
 import { SettingsView } from '../../src/components/workbench/SettingsView';
 import { TransferView } from '../../src/components/workbench/TransferView';
 import {
+  type JobCompletionBadge,
   useWorkbenchJobs,
   WorkbenchJobsProvider,
+  type WorkbenchTabKey,
 } from '../../src/components/workbench/WorkbenchJobsContext';
 import {
   createDefaultByokStore,
@@ -32,6 +36,7 @@ import {
   type ByokStore,
   type CanonicalUrl,
   type Preferences,
+  type PrivacyClientSummary,
   type RootTreeMap,
   type ThemeMode,
   type UrlStats,
@@ -45,6 +50,7 @@ import {
 import { getAllCachedFaviconsMap, getAllUrlStatsMap } from '../../src/infra/db';
 import { isFirefoxRuntime } from '../../src/infra/favicon';
 import { sendBackgroundRequest } from '../../src/infra/messaging';
+import { getPrivacyClientSummary, onPrivacyStateChanged } from '../../src/infra/privacy';
 import {
   getByokStore,
   getPreferences,
@@ -52,7 +58,7 @@ import {
   updatePreferences,
 } from '../../src/infra/storage';
 
-type TabKey = 'library' | 'ai' | 'health' | 'transfer' | 'settings';
+type TabKey = WorkbenchTabKey;
 
 function parseHashState(rawHash: string = window.location.hash): {
   tab: TabKey;
@@ -84,6 +90,7 @@ interface WorkbenchShellProps {
   readonly roots: RootTreeMap;
   readonly stats: Record<CanonicalUrl, UrlStats>;
   readonly favicons: Record<string, string>;
+  readonly privacy: PrivacyClientSummary;
   readonly preferences: Preferences;
   readonly byokStore: ByokStore;
   readonly activeByok: ByokCredentials;
@@ -93,6 +100,7 @@ interface WorkbenchShellProps {
   readonly theme: 'light' | 'dark';
   readonly onSelectTab: (tab: TabKey) => void;
   readonly onUpdatePreferences: (patch: Partial<Preferences>) => Promise<void>;
+  readonly onPrivacyChanged: (next: PrivacyClientSummary) => void;
   readonly onRefresh: () => Promise<void>;
   readonly onGrantFirefoxPerm: () => Promise<void>;
   readonly onOpenWelcome: () => void;
@@ -107,6 +115,7 @@ function WorkbenchShell({
   roots,
   stats,
   favicons,
+  privacy,
   preferences,
   byokStore,
   activeByok,
@@ -116,6 +125,7 @@ function WorkbenchShell({
   theme,
   onSelectTab,
   onUpdatePreferences,
+  onPrivacyChanged,
   onRefresh,
   onGrantFirefoxPerm,
   onOpenWelcome,
@@ -132,6 +142,7 @@ function WorkbenchShell({
     icon: typeof LayoutGrid;
     running: boolean;
     runningBadge?: string;
+    completionBadge?: JobCompletionBadge;
   }[] = [
     { key: 'library', label: dict.navLibrary, icon: LayoutGrid, running: false },
     {
@@ -142,6 +153,7 @@ function WorkbenchShell({
       runningBadge: jobs.semanticRunning
         ? `${jobs.semanticProgress.done}/${jobs.semanticProgress.total}`
         : dict.navRunningBadge,
+      completionBadge: jobs.aiNavBadge,
     },
     {
       key: 'health',
@@ -151,6 +163,7 @@ function WorkbenchShell({
       runningBadge: jobs.healthRunning
         ? `${jobs.healthProgress.done}/${jobs.healthProgress.total}`
         : undefined,
+      completionBadge: jobs.healthBadge,
     },
     { key: 'transfer', label: dict.navTransfer, icon: ArrowLeftRight, running: false },
     { key: 'settings', label: dict.navSettings, icon: Settings, running: false },
@@ -182,7 +195,7 @@ function WorkbenchShell({
           </div>
 
           <div className="space-y-1">
-            {navItems.map(({ key, label, icon: Icon, running, runningBadge }) => {
+            {navItems.map(({ key, label, icon: Icon, running, runningBadge, completionBadge }) => {
               const active = activeTab === key;
               return (
                 <button
@@ -210,6 +223,28 @@ function WorkbenchShell({
                       </span>
                       {runningBadge ? <span>{runningBadge}</span> : null}
                     </span>
+                  ) : completionBadge === 'done' ? (
+                    <span
+                      style={{
+                        backgroundColor: 'var(--bsb-success-soft)',
+                        color: 'var(--bsb-success)',
+                      }}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] font-medium shrink-0"
+                    >
+                      <CheckCircle2 size={11} />
+                      <span>{dict.navJobCompleted}</span>
+                    </span>
+                  ) : completionBadge === 'error' ? (
+                    <span
+                      style={{
+                        backgroundColor: 'var(--bsb-danger-soft)',
+                        color: 'var(--bsb-danger)',
+                      }}
+                      className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] font-medium shrink-0"
+                    >
+                      <AlertCircle size={11} />
+                      <span>{dict.navJobError}</span>
+                    </span>
                   ) : null}
                 </button>
               );
@@ -226,7 +261,9 @@ function WorkbenchShell({
             <BookOpen size={15} />
             <span>{dict.navGuide}</span>
           </button>
-          <div className="px-3 pb-1 text-[11px] font-mono text-[var(--bsb-muted)]">v1.0.0</div>
+          <div className="px-3 pb-1 text-[11px] font-mono text-[var(--bsb-muted)]">
+            v{browser.runtime.getManifest().version}
+          </div>
         </div>
       </nav>
 
@@ -263,11 +300,13 @@ function WorkbenchShell({
               roots={roots}
               stats={stats}
               favicons={favicons}
+              privacy={privacy}
               isFirefox={firefox}
               preferences={preferences}
               initialQuery={initialQuery}
               queryVersion={queryVersion}
               onUpdatePreferences={onUpdatePreferences}
+              onPrivacyChanged={onPrivacyChanged}
               onRefresh={onRefresh}
             />
           ) : null}
@@ -275,6 +314,7 @@ function WorkbenchShell({
           {displayedTab === 'ai' ? (
             <AiStudioView
               roots={roots}
+              privacyMasks={privacy.masks}
               byok={activeByok}
               favicons={favicons}
               isFirefox={firefox}
@@ -285,7 +325,12 @@ function WorkbenchShell({
           ) : null}
 
           {displayedTab === 'health' ? (
-            <LinkHealthView roots={roots} locale={preferences.locale} onRefresh={onRefresh} />
+            <LinkHealthView
+              roots={roots}
+              privacyMasks={privacy.masks}
+              locale={preferences.locale}
+              onRefresh={onRefresh}
+            />
           ) : null}
 
           {displayedTab === 'transfer' ? (
@@ -303,9 +348,12 @@ function WorkbenchShell({
               preferences={preferences}
               byokStore={byokStore}
               siteBlocklist={blocklist}
+              privacy={privacy}
+              isFirefox={firefox}
               onUpdatePreferences={onUpdatePreferences}
               onByokStoreSaved={onByokStoreSaved}
               onBlocklistSaved={onBlocklistSaved}
+              onPrivacyChanged={onPrivacyChanged}
               onOpenWelcome={onOpenWelcome}
             />
           ) : null}
@@ -337,6 +385,13 @@ export function WorkbenchApp() {
   const [roots, setRoots] = useState<RootTreeMap>(() => createEmptyRootTreeMap());
   const [stats, setStats] = useState<Record<CanonicalUrl, UrlStats>>({});
   const [favicons, setFavicons] = useState<Record<string, string>>({});
+  const [privacy, setPrivacy] = useState<PrivacyClientSummary>({
+    configured: false,
+    webAuthnBound: false,
+    authPolicy: 'always',
+    graceUntil: 0,
+    masks: {},
+  });
   const [preferences, setPreferences] = useState<Preferences>(DEFAULT_PREFERENCES);
   const [byokStore, setByokStore] = useState<ByokStore>(() =>
     createDefaultByokStore(getDefaultProviderForLocale(resolveLocale(DEFAULT_PREFERENCES.locale))),
@@ -416,13 +471,14 @@ export function WorkbenchApp() {
 
     const execute = async () => {
       const loadedPrefs = await getPreferences();
-      const [loadedRoots, loadedStats, loadedFavicons, loadedByokStore, loadedBlocklist] =
+      const [loadedRoots, loadedStats, loadedFavicons, loadedByokStore, loadedBlocklist, loadedPrivacy] =
         await Promise.all([
           loadRootTrees(),
           getAllUrlStatsMap(),
           getAllCachedFaviconsMap(),
           getByokStore(loadedPrefs.locale),
           getSiteBlocklist(),
+          getPrivacyClientSummary(),
         ]);
       setRoots(loadedRoots);
       setStats(loadedStats);
@@ -430,6 +486,7 @@ export function WorkbenchApp() {
       setPreferences(loadedPrefs);
       setByokStore(loadedByokStore);
       setBlocklist(loadedBlocklist);
+      setPrivacy(loadedPrivacy);
     };
 
     const task = (async () => {
@@ -491,6 +548,12 @@ export function WorkbenchApp() {
       }
     });
 
+    const stopPrivacyListener = onPrivacyStateChanged(() => {
+      getPrivacyClientSummary()
+        .then((next) => setPrivacy(next))
+        .catch(() => undefined);
+    });
+
     browser.bookmarks.onCreated.addListener(onBookmarkMutated);
     browser.bookmarks.onRemoved.addListener(onBookmarkMutated);
     browser.bookmarks.onChanged.addListener(onBookmarkMutated);
@@ -501,6 +564,7 @@ export function WorkbenchApp() {
     return () => {
       clearScheduledRefresh();
       stopBatchListener();
+      stopPrivacyListener();
       browser.bookmarks.onCreated.removeListener(onBookmarkMutated);
       browser.bookmarks.onRemoved.removeListener(onBookmarkMutated);
       browser.bookmarks.onChanged.removeListener(onBookmarkMutated);
@@ -535,7 +599,9 @@ export function WorkbenchApp() {
 
   return (
     <WorkbenchJobsProvider
+      activeTab={activeTab}
       roots={roots}
+      privacyMasks={privacy.masks}
       byok={activeByok}
       locale={preferences.locale}
       onRefresh={refreshAll}
@@ -547,6 +613,7 @@ export function WorkbenchApp() {
         roots={roots}
         stats={stats}
         favicons={favicons}
+        privacy={privacy}
         preferences={preferences}
         byokStore={byokStore}
         activeByok={activeByok}
@@ -556,6 +623,7 @@ export function WorkbenchApp() {
         theme={theme}
         onSelectTab={handleSelectTab}
         onUpdatePreferences={handleUpdatePreferences}
+        onPrivacyChanged={setPrivacy}
         onRefresh={refreshAll}
         onGrantFirefoxPerm={handleGrantFirefoxPerm}
         onOpenWelcome={handleOpenWelcome}

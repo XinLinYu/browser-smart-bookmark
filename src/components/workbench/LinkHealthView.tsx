@@ -19,6 +19,7 @@ import type {
   LinkHealthRecord,
   LinkHealthStatus,
   LocaleMode,
+  PrivacyMaskEntry,
   RootTreeMap,
 } from '../../domain/types';
 import { getDict } from '../../i18n';
@@ -41,6 +42,7 @@ import { useWorkbenchJobs } from './WorkbenchJobsContext';
 
 interface LinkHealthViewProps {
   readonly roots: RootTreeMap;
+  readonly privacyMasks: Record<CanonicalUrl, PrivacyMaskEntry>;
   readonly locale: LocaleMode;
   readonly onRefresh: () => Promise<void>;
 }
@@ -49,10 +51,13 @@ type ConfirmModalState =
   | { readonly kind: 'clean-dead'; readonly bookmarkIds: readonly string[] }
   | { readonly kind: 'replace-redirected'; readonly targets: readonly RedirectReplaceTarget[] };
 
-export function LinkHealthView({ roots, locale, onRefresh }: LinkHealthViewProps) {
+export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkHealthViewProps) {
   const dict = getDict(locale);
   const jobs = useWorkbenchJobs();
-  const entries = useMemo(() => flattenRootTrees(roots), [roots]);
+  const entries = useMemo(
+    () => flattenRootTrees(roots).filter((entry) => !privacyMasks[entry.bookmark.canonicalUrl]),
+    [privacyMasks, roots],
+  );
   const records = jobs.healthRecords;
 
   const [filter, setFilter] = useState<'all' | LinkHealthStatus>('all');

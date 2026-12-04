@@ -1,8 +1,10 @@
 import {
+  AlertCircle,
   AlertTriangle,
   BookmarkCheck,
   BookmarkPlus,
   Check,
+  CheckCircle2,
   ChevronDown,
   CopyCheck,
   ExternalLink,
@@ -29,7 +31,9 @@ import {
 } from '../../domain/dedup';
 import type {
   ByokCredentials,
+  CanonicalUrl,
   LocaleMode,
+  PrivacyMaskEntry,
   RootTreeMap,
   SemanticDedupScope,
   SiteRecommendation,
@@ -51,10 +55,11 @@ import {
   useRetainedValue,
 } from '../motion/Presence';
 import { FloatingActionDock } from './FloatingActionDock';
-import { type AiSubTab, useWorkbenchJobs } from './WorkbenchJobsContext';
+import { type AiSubTab, type JobCompletionBadge, useWorkbenchJobs } from './WorkbenchJobsContext';
 
 interface AiStudioViewProps {
   readonly roots: RootTreeMap;
+  readonly privacyMasks: Record<CanonicalUrl, PrivacyMaskEntry>;
   readonly byok: ByokCredentials;
   readonly favicons: Record<string, string>;
   readonly isFirefox: boolean;
@@ -99,6 +104,7 @@ function extractDomain(url: string): string {
 
 export function AiStudioView({
   roots,
+  privacyMasks,
   byok,
   favicons,
   isFirefox,
@@ -113,7 +119,10 @@ export function AiStudioView({
   const jobs = useWorkbenchJobs();
   const { renderedKey: displayedSubTab, state: subTabMotionState } = useAnimatedKey(jobs.aiSubTab, 120);
 
-  const allEntries = useMemo(() => flattenRootTrees(roots), [roots]);
+  const allEntries = useMemo(
+    () => flattenRootTrees(roots).filter((entry) => !privacyMasks[entry.bookmark.canonicalUrl]),
+    [privacyMasks, roots],
+  );
   const allFolders = useMemo(() => listAllFolders(roots, locale), [locale, roots]);
   const entryById = useMemo(() => new Map(allEntries.map((e) => [e.bookmark.id, e])), [allEntries]);
 
@@ -121,10 +130,13 @@ export function AiStudioView({
     const map = new Map<string, number>();
     for (const f of allFolders) {
       const folder = findFolderById(roots, f.id);
-      map.set(f.id, folder ? flattenFolder(folder).length : 0);
+      map.set(
+        f.id,
+        folder ? flattenFolder(folder).filter((e) => !privacyMasks[e.bookmark.canonicalUrl]).length : 0,
+      );
     }
     return map;
-  }, [allFolders, roots]);
+  }, [allFolders, privacyMasks, roots]);
 
   // --- Exact Dedup Local Selection ---
   const exactGroups = useMemo(() => findExactDuplicates(allEntries), [allEntries]);
@@ -192,8 +204,10 @@ export function AiStudioView({
       return allEntries;
     }
     const folder = findFolderById(roots, jobs.semanticFolderId);
-    return folder ? flattenFolder(folder) : [];
-  }, [allEntries, jobs.semanticFolderId, jobs.semanticScope, roots]);
+    return folder
+      ? flattenFolder(folder).filter((entry) => !privacyMasks[entry.bookmark.canonicalUrl])
+      : [];
+  }, [allEntries, jobs.semanticFolderId, jobs.semanticScope, privacyMasks, roots]);
 
   const estimatedTokens = useMemo(
     () => estimateTokensForEntries(scopedSemanticEntries),
@@ -202,8 +216,10 @@ export function AiStudioView({
 
   const recFolderEntries = useMemo(() => {
     const folder = findFolderById(roots, jobs.recFolderId);
-    return folder ? flattenFolder(folder) : [];
-  }, [jobs.recFolderId, roots]);
+    return folder
+      ? flattenFolder(folder).filter((entry) => !privacyMasks[entry.bookmark.canonicalUrl])
+      : [];
+  }, [jobs.recFolderId, privacyMasks, roots]);
 
   const recFolderLabel = useMemo(
     () => allFolders.find((f) => f.id === jobs.recFolderId)?.label ?? '',
@@ -369,15 +385,13 @@ export function AiStudioView({
     return jobs.recRunning ? 20 : 100;
   })();
 
-  const tabBtn = (id: AiSubTab, label: string, running: boolean) => {
+  const tabBtn = (id: AiSubTab, label: string, running: boolean, badge: JobCompletionBadge = null) => {
     const active = jobs.aiSubTab === id;
     return (
       <button
         type="button"
         onClick={() => {
           jobs.setAiSubTab(id);
-          if (id === 'semantic') jobs.clearSemanticError();
-          if (id === 'recommend') jobs.clearRecError();
         }}
         style={{
           backgroundColor: active ? 'var(--bsb-accent-soft)' : 'transparent',
@@ -398,6 +412,10 @@ export function AiStudioView({
               className="relative inline-flex h-2 w-2 rounded-full"
             />
           </span>
+        ) : badge === 'done' ? (
+          <CheckCircle2 size={13} className="text-[var(--bsb-success)] shrink-0" />
+        ) : badge === 'error' ? (
+          <AlertCircle size={13} className="text-[var(--bsb-danger)] shrink-0" />
         ) : null}
       </button>
     );
@@ -420,9 +438,9 @@ export function AiStudioView({
       <div className="bsb-scroll flex-1 overflow-y-auto p-6 pb-28 space-y-5 max-w-[1100px] w-full">
         {/* Sub-tab Strip */}
         <div className="flex flex-wrap items-center gap-2">
-          {tabBtn('exact', `${dict.aiExactTab} (${exactGroups.length})`, false)}
-          {tabBtn('semantic', dict.aiSemanticTab, jobs.semanticRunning)}
-          {tabBtn('recommend', dict.aiRecommendTab, jobs.recRunning)}
+          {tabBtn('exact', `${dict.aiExactTab} (${exactGroups.length})`, false, null)}
+          {tabBtn('semantic', dict.aiSemanticTab, jobs.semanticRunning, jobs.semanticBadge)}
+          {tabBtn('recommend', dict.aiRecommendTab, jobs.recRunning, jobs.recBadge)}
         </div>
 
         {/* Error Banner */}

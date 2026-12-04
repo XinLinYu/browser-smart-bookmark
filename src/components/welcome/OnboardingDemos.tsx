@@ -1610,3 +1610,236 @@ export function WorkbenchStage({ locale, activeTab, onSelectTab }: WorkbenchStag
     </BrowserShell>
   );
 }
+
+interface HideNativeBarStageProps {
+  readonly locale: LocaleMode;
+  readonly isMac: boolean;
+  readonly unlocked: boolean;
+  readonly celebrateSeq: number;
+}
+
+interface ConfettiPieceSpec {
+  readonly id: number;
+  readonly x: number;
+  readonly y: number;
+  readonly rot: number;
+  readonly delay: number;
+  readonly color: string;
+  readonly width: number;
+  readonly height: number;
+  readonly radius: string;
+}
+
+const CONFETTI_COLORS = [
+  '#f59e0b',
+  '#10b981',
+  '#3b82f6',
+  '#ec4899',
+  '#8b5cf6',
+  '#ef4444',
+  '#14b8a6',
+] as const;
+
+const CONFETTI_PIECES: readonly ConfettiPieceSpec[] = Array.from({ length: 34 }, (_, idx) => {
+  const spread = (idx / 33) * Math.PI - Math.PI / 2;
+  const jitter = ((idx * 37) % 19 - 9) * 0.032;
+  const angle = spread * 1.32 + jitter;
+  const dist = 78 + ((idx * 53) % 92);
+  const x = Math.round(Math.sin(angle) * dist * 1.38);
+  const y = Math.round(-Math.abs(Math.cos(angle)) * dist - 26 - ((idx * 29) % 34));
+  const rot = (idx % 2 === 0 ? 1 : -1) * (150 + ((idx * 47) % 210));
+  const delay = (idx * 17) % 110;
+  const shapeKind = idx % 3;
+  return {
+    id: idx,
+    x,
+    y,
+    rot,
+    delay,
+    color: CONFETTI_COLORS[idx % CONFETTI_COLORS.length] ?? '#f59e0b',
+    width: shapeKind === 0 ? 9 : shapeKind === 1 ? 6 : 7,
+    height: shapeKind === 0 ? 4 : shapeKind === 1 ? 6 : 7,
+    radius: shapeKind === 1 ? '999px' : shapeKind === 0 ? '2px' : '1.5px',
+  };
+});
+
+export function HideNativeBarStage({ locale, isMac, unlocked, celebrateSeq }: HideNativeBarStageProps) {
+  const dict = getDict(locale);
+  const isZh = resolveLocale(locale) === 'zh-CN';
+  const [demoHidden, setDemoHidden] = useState(false);
+  const [keyPressed, setKeyPressed] = useState(false);
+  const [burstId, setBurstId] = useState<number>(0);
+
+  useEffect(() => {
+    if (celebrateSeq <= 0) {
+      return;
+    }
+    setBurstId(celebrateSeq);
+    const timer = window.setTimeout(() => {
+      setBurstId((curr) => (curr === celebrateSeq ? 0 : curr));
+    }, 1550);
+    return () => window.clearTimeout(timer);
+  }, [celebrateSeq]);
+
+  useEffect(() => {
+    if (unlocked) {
+      setDemoHidden(true);
+      setKeyPressed(false);
+      return;
+    }
+    let cancelled = false;
+    const timers: number[] = [];
+    const schedule = (fn: () => void, ms: number) => {
+      const id = window.setTimeout(() => {
+        if (!cancelled) fn();
+      }, ms);
+      timers.push(id);
+    };
+
+    const runCycle = () => {
+      setDemoHidden(false);
+      setKeyPressed(false);
+      schedule(() => setKeyPressed(true), 1200);
+      schedule(() => {
+        setKeyPressed(false);
+        setDemoHidden(true);
+      }, 1750);
+      schedule(() => runCycle(), 4800);
+    };
+
+    runCycle();
+    return () => {
+      cancelled = true;
+      for (const t of timers) window.clearTimeout(t);
+    };
+  }, [unlocked]);
+
+  const keys = isMac ? ['⌘', 'Shift', 'B'] : ['Ctrl', 'Shift', 'B'];
+  const barVisible = !unlocked && !demoHidden;
+
+  return (
+    <BrowserShell urlLabel="https://workspace.example.dev">
+      <div className="relative h-[430px] flex flex-col overflow-hidden">
+        {/* Simulated Built-in Browser Bookmarks Bar */}
+        <div
+          style={{
+            backgroundColor: 'var(--bsb-surface-subtle)',
+            borderColor: 'var(--bsb-border)',
+            height: barVisible ? '38px' : '0px',
+            opacity: barVisible ? 1 : 0,
+            transition: 'height 380ms var(--bsb-ease-expo), opacity 260ms var(--bsb-ease-quart)',
+          }}
+          className="px-4 border-b overflow-hidden flex items-center gap-2 text-[11.5px] text-[var(--bsb-muted)] shrink-0"
+        >
+          {(isZh ? ['AI 工具', '开发文档', '设计素材', '常用站点'] : ['AI Tools', 'Docs', 'Design', 'Daily']).map(
+            (name) => (
+              <span
+                key={name}
+                style={{ backgroundColor: 'var(--bsb-surface-solid)', borderColor: 'var(--bsb-border)' }}
+                className="px-2 py-0.5 rounded-md border inline-flex items-center gap-1.5 shrink-0"
+              >
+                <Folder size={11} className="text-[var(--bsb-accent)]" />
+                <span>{name}</span>
+              </span>
+            ),
+          )}
+        </div>
+
+        {/* Viewport Body with Subtle Top Hotzone Glow once Built-in Bar Collapses */}
+        <div className="relative flex-1 flex flex-col items-center justify-center p-8 gap-7">
+          <div
+            style={{
+              opacity: barVisible ? 0 : 1,
+              transition: 'opacity 320ms var(--bsb-ease-expo) 120ms',
+            }}
+            className="bsb-hotzone-band absolute top-0 left-[12%] right-[12%] h-[6px]"
+          />
+
+          {/* Tactile Keycap Chord */}
+          <div className="flex items-center gap-2.5">
+            {keys.map((keyLabel, index) => (
+              <div key={keyLabel} className="flex items-center gap-2.5">
+                <span
+                  style={{
+                    backgroundColor: unlocked
+                      ? 'var(--bsb-success-soft)'
+                      : keyPressed
+                        ? 'var(--bsb-accent)'
+                        : 'var(--bsb-surface-solid)',
+                    borderColor: unlocked
+                      ? 'var(--bsb-success)'
+                      : keyPressed
+                        ? 'var(--bsb-accent)'
+                        : 'var(--bsb-border-strong)',
+                    color: unlocked
+                      ? 'var(--bsb-success)'
+                      : keyPressed
+                        ? 'var(--bsb-accent-fg)'
+                        : 'var(--bsb-fg)',
+                    transform: keyPressed ? 'translateY(2px) scale(0.96)' : 'translateY(0) scale(1)',
+                    boxShadow: keyPressed
+                      ? '0 1px 0 var(--bsb-border-strong)'
+                      : '0 4px 0 var(--bsb-border-strong)',
+                    transition: 'all 180ms var(--bsb-ease-expo)',
+                  }}
+                  className="min-w-[54px] h-12 px-4 rounded-xl border font-mono text-[15px] font-semibold inline-flex items-center justify-center"
+                >
+                  {keyLabel}
+                </span>
+                {index < keys.length - 1 ? (
+                  <span className="text-[14px] font-mono text-[var(--bsb-muted)]">+</span>
+                ) : null}
+              </div>
+            ))}
+          </div>
+
+          {/* Live State Indicator Pill + Confetti Celebration Burst */}
+          <div className="relative inline-flex items-center justify-center">
+            {burstId > 0 ? (
+              <div
+                key={`confetti-${burstId}`}
+                aria-hidden="true"
+                className="pointer-events-none absolute left-1/2 top-1/2 z-10"
+              >
+                {CONFETTI_PIECES.map((piece) => (
+                  <span
+                    key={piece.id}
+                    style={
+                      {
+                        width: `${piece.width}px`,
+                        height: `${piece.height}px`,
+                        borderRadius: piece.radius,
+                        backgroundColor: piece.color,
+                        '--cx': `${piece.x}px`,
+                        '--cy': `${piece.y}px`,
+                        '--cr': `${piece.rot}deg`,
+                        '--cd': `${piece.delay}ms`,
+                      } as React.CSSProperties
+                    }
+                    className="bsb-confetti-piece absolute -left-1 -top-1 block"
+                  />
+                ))}
+              </div>
+            ) : null}
+
+            <div
+              key={unlocked ? 'unlocked-pill' : 'waiting-pill'}
+              style={{
+                backgroundColor: unlocked ? 'var(--bsb-success-soft)' : 'var(--bsb-surface-subtle)',
+                borderColor: unlocked ? 'var(--bsb-success)' : 'var(--bsb-border)',
+                color: unlocked ? 'var(--bsb-success)' : 'var(--bsb-muted)',
+                transition: 'all 300ms var(--bsb-ease-expo)',
+              }}
+              className={`relative z-20 px-4 py-2 rounded-full border text-[12.5px] font-medium inline-flex items-center gap-2 ${
+                unlocked ? 'bsb-ob-pop' : ''
+              }`}
+            >
+              {unlocked ? <CheckCircle2 size={15} /> : <Keyboard size={15} className="text-[var(--bsb-accent)]" />}
+              <span>{unlocked ? dict.welcomeStepHideBarDetected : dict.welcomeStepHideBarWaiting}</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </BrowserShell>
+  );
+}

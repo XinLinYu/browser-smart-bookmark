@@ -9,6 +9,41 @@ export type TriggerSensitivity = 'fast' | 'standard' | 'steady';
 export type ThemeMode = 'system' | 'light' | 'dark';
 export type LocaleMode = 'auto' | 'zh-CN' | 'en';
 export type ResolvedLocale = 'zh-CN' | 'en';
+export type PrivacyAuthPolicy = 'always' | 'grace-2m';
+
+export interface PrivacyMaskEntry {
+  readonly canonicalUrl: CanonicalUrl;
+  readonly aliasTitle: string;
+  readonly letter: string;
+  readonly color: string;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+}
+
+export interface PrivacyPasswordHash {
+  readonly saltBase64: string;
+  readonly hashBase64: string;
+  readonly iterations: number;
+}
+
+export interface PrivacyWebAuthnCredential {
+  readonly credentialIdBase64: string;
+  readonly createdAt: number;
+}
+
+export interface PrivacyConfig {
+  readonly passwordHash: PrivacyPasswordHash | null;
+  readonly webAuthn: PrivacyWebAuthnCredential | null;
+  readonly authPolicy: PrivacyAuthPolicy;
+}
+
+export interface PrivacyClientSummary {
+  readonly configured: boolean;
+  readonly webAuthnBound: boolean;
+  readonly authPolicy: PrivacyAuthPolicy;
+  readonly graceUntil: number;
+  readonly masks: Record<CanonicalUrl, PrivacyMaskEntry>;
+}
 
 export type CanonicalUrl = string;
 
@@ -283,6 +318,7 @@ export interface TopBarInitialView {
   readonly preferences: Preferences;
   readonly siteBlocklist: readonly string[];
   readonly isFirefox: boolean;
+  readonly privacy: PrivacyClientSummary;
 }
 
 export interface TopBarFolderChildrenResponse {

@@ -517,7 +517,7 @@
 @keyframes bsbViewIn {
   from {
     opacity: 0;
-    transform: translateY(8px);
+    transform: translateY(5px);
   }
   to {
     opacity: 1;
@@ -532,7 +532,7 @@
   }
   to {
     opacity: 0;
-    transform: translateY(-4px);
+    transform: translateY(-3px);
   }
 }
 
@@ -704,7 +704,7 @@
 }
 
 .bsb-animate-card {
-  animation: bsbCardIn 300ms var(--bsb-ease-expo) var(--bsb-stagger, 0ms) both;
+  animation: bsbCardIn 300ms var(--bsb-ease-expo) var(--bsb-stagger, 0ms) backwards;
 }
 
 .bsb-animate-view {
@@ -717,16 +717,16 @@
 
 /* Presence-managed enter / exit Choreography */
 .bsb-motion[data-bsb-motion='view'][data-bsb-state='entering'] {
-  animation: bsbViewIn 240ms var(--bsb-ease-expo) both;
+  animation: bsbViewIn 200ms var(--bsb-ease-expo) backwards;
 }
 
 .bsb-motion[data-bsb-motion='view'][data-bsb-state='exiting'] {
-  animation: bsbViewOut 130ms var(--bsb-ease-exit) both;
+  animation: bsbViewOut 95ms var(--bsb-ease-exit) forwards;
   pointer-events: none;
 }
 
 .bsb-motion[data-bsb-motion='card'][data-bsb-state='entering'] {
-  animation: bsbCardIn 310ms var(--bsb-ease-expo) var(--bsb-stagger, 0ms) both;
+  animation: bsbCardIn 310ms var(--bsb-ease-expo) var(--bsb-stagger, 0ms) backwards;
 }
 
 .bsb-motion[data-bsb-motion='card'][data-bsb-state='exiting'] {
@@ -1039,6 +1039,109 @@
   background-size: 26px 26px;
 }
 
+/* Smooth tail fade-out for single-line folder preview items */
+.bsb-fade-tail {
+  overflow: hidden;
+  white-space: nowrap;
+  -webkit-mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 26px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 0%, #000 calc(100% - 26px), transparent 100%);
+}
+
+/* Horizontal overflow edge fades for multi-column FolderPanel */
+.bsb-panel-fade-left {
+  background: linear-gradient(to right, var(--bsb-surface) 0%, var(--bsb-surface) 38%, transparent 100%);
+}
+
+.bsb-panel-fade-right {
+  background: linear-gradient(to left, var(--bsb-surface) 0%, var(--bsb-surface) 38%, transparent 100%);
+}
+
+/* Drag-and-drop visual states (ADR-0011) */
+.bsb-dragging {
+  opacity: 0.42;
+  transform: scale(0.97);
+}
+
+.bsb-drop-center {
+  border-color: var(--bsb-accent) !important;
+  background-color: var(--bsb-accent-soft) !important;
+  box-shadow: 0 0 0 2px var(--bsb-accent-soft);
+}
+
+.bsb-drop-before-x,
+.bsb-drop-after-x,
+.bsb-drop-before-y,
+.bsb-drop-after-y {
+  position: relative;
+}
+
+.bsb-drop-before-x::before,
+.bsb-drop-after-x::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  width: 2.5px;
+  border-radius: 999px;
+  background-color: var(--bsb-accent);
+  pointer-events: none;
+  z-index: 20;
+}
+
+.bsb-drop-before-x::before {
+  left: -4px;
+}
+
+.bsb-drop-after-x::after {
+  right: -4px;
+}
+
+.bsb-drop-before-y::before,
+.bsb-drop-after-y::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2.5px;
+  border-radius: 999px;
+  background-color: var(--bsb-accent);
+  pointer-events: none;
+  z-index: 20;
+}
+
+.bsb-drop-before-y::before {
+  top: -4px;
+}
+
+.bsb-drop-after-y::after {
+  bottom: -4px;
+}
+
+@keyframes bsbConfettiBurst {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 0, 0) scale(0.3) rotate(0deg);
+  }
+  12% {
+    opacity: 1;
+    transform: translate3d(calc(var(--cx) * 0.45), calc(var(--cy) * 0.72), 0) scale(1.06)
+      rotate(calc(var(--cr) * 0.35));
+  }
+  58% {
+    opacity: 1;
+    transform: translate3d(var(--cx), var(--cy), 0) scale(1) rotate(calc(var(--cr) * 0.78));
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(calc(var(--cx) * 1.12), calc(var(--cy) + 72px), 0) scale(0.6)
+      rotate(var(--cr));
+  }
+}
+
+.bsb-confetti-piece {
+  animation: bsbConfettiBurst 1320ms var(--bsb-ease-expo) var(--cd, 0ms) both;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .bsb-ob-rise,
   .bsb-ob-stage,
@@ -1056,6 +1159,7 @@
   .bsb-animate-stream-line,
   .bsb-motion,
   .bsb-orb-pulse,
+  .bsb-confetti-piece,
   .bsb-shimmer-track::after {
     animation: none !important;
   }

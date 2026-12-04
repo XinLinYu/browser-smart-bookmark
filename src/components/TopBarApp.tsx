@@ -3,6 +3,8 @@ import {
   BookmarkPlus,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   Folder as FolderIcon,
   LayoutGrid,
   Pencil,
@@ -16,6 +18,7 @@ import { getTotalVisits } from '../domain/stats';
 import type {
   Bookmark,
   CanonicalUrl,
+  PrivacyClientSummary,
   RootSlot,
   TopBarFolderChildrenResponse,
   TopBarInitialView,
@@ -26,13 +29,22 @@ import type {
 import { getDict } from '../i18n';
 import { sendBackgroundRequest } from '../infra/messaging';
 import { BookmarkIcon } from './BookmarkIcon';
-import { FolderPanel, type FolderTargetMeta } from './FolderPanel';
+import {
+  type DragPayload,
+  type DropHintState,
+  FolderPanel,
+  type FolderTargetMeta,
+  type InlineRenameState,
+  resolveDropZone,
+} from './FolderPanel';
+import { PrivacyAuthModal, type PrivacyAuthModalMode } from './PrivacyAuthModal';
 import { usePresence, useRetainedValue } from './motion/Presence';
 import { attachSmoothHorizontalWheel } from './smooth-wheel';
 
 const PANEL_GRACE_PADDING_PX = 6;
 const EXIT_ANIMATION_MS = 140;
 const SEARCH_DEBOUNCE_MS = 50;
+const DRAG_SPRING_OPEN_MS = 450;
 
 interface TopBarAppProps {
   readonly initialView: TopBarInitialView;
@@ -53,6 +65,11 @@ interface EditModalState {
   readonly url: string;
 }
 
+interface PrivacyModalState {
+  readonly mode: PrivacyAuthModalMode;
+  readonly bookmark: Bookmark;
+}
+
 function resolveTheme(mode: TopBarInitialView['preferences']['theme']): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') {
     return mode;
@@ -67,6 +84,7 @@ export function TopBarApp({
   onRegisterClose,
 }: TopBarAppProps) {
   const [view, setView] = useState<TopBarInitialView>(initialView);
+  const [privacy, setPrivacy] = useState<PrivacyClientSummary>(initialView.privacy);
   const [statsMap, setStatsMap] = useState<Record<CanonicalUrl, UrlStats>>({});
   const [faviconsMap, setFaviconsMap] = useState<Record<string, string>>(initialView.favicons);
   const [searchExpanded, setSearchExpanded] = useState(
@@ -83,6 +101,11 @@ export function TopBarApp({
   const [activeKeyboardDepth, setActiveKeyboardDepth] = useState(-1);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [editModal, setEditModal] = useState<EditModalState | null>(null);
+  const [privacyModal, setPrivacyModal] = useState<PrivacyModalState | null>(null);
+  const [inlineRename, setInlineRename] = useState<InlineRenameState | null>(null);
+  const [dragItem, setDragItem] = useState<DragPayload | null>(null);
+  const [dropHint, setDropHint] = useState<DropHintState | null>(null);
+  const [toastNotice, setToastNotice] = useState<string | null>(null);
   const [justBookmarked, setJustBookmarked] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
   const [topBarBottom, setTopBarBottom] = useState(53);
@@ -94,6 +117,8 @@ export function TopBarApp({
   const retainedCtx = useRetainedValue(contextMenu, ctxPresence.mounted);
   const editPresence = usePresence(editModal !== null, 150);
   const retainedEdit = useRetainedValue(editModal, editPresence.mounted);
+  const toastPresence = usePresence(toastNotice !== null, 140);
+  const retainedToast = useRetainedValue(toastNotice, toastPresence.mounted);
 
   const rootContainerRef = useRef<HTMLDivElement | null>(null);
   const topBarRef = useRef<HTMLDivElement | null>(null);
@@ -102,7 +127,14 @@ export function TopBarApp({
   const searchPanelRef = useRef<HTMLDivElement | null>(null);
   const searchScrollRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const stripRenameInputRef = useRef<HTMLInputElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const springOpenTimerRef = useRef<number | null>(null);
+  const springOpenTargetIdRef = useRef<string | null>(null);
+  const renameCommittingRef = useRef(false);
+  const lastFocusedRenameKeyRef = useRef<string | null>(null);
+  const dragItemRef = useRef<DragPayload | null>(null);
   const dismissSourceRef = useRef<'hover' | 'explicit' | null>(null);
   const folderCacheRef = useRef<Map<string, TopBarFolderChildrenResponse>>(new Map());
   const folderInflightRef = useRef<Map<string, Promise<TopBarFolderChildrenResponse>>>(new Map());
@@ -111,6 +143,26 @@ export function TopBarApp({
   const prefs = view.preferences;
   const dict = getDict(prefs.locale);
   const resolvedTheme = resolveTheme(prefs.theme);
+  const privacyMasks = privacy.masks;
+
+  const pushNotice = useCallback((message: string) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToastNotice(message);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastNotice(null);
+      toastTimerRef.current = null;
+    }, 2600);
+  }, []);
+
+  const clearSpringOpenTimer = useCallback(() => {
+    if (springOpenTimerRef.current !== null) {
+      window.clearTimeout(springOpenTimerRef.current);
+      springOpenTimerRef.current = null;
+    }
+    springOpenTargetIdRef.current = null;
+  }, []);
 
   const getCachedFolderChildren = useCallback((folderIds: readonly string[]) => {
     return folderCacheRef.current.get(folderIds.join(','));
@@ -159,6 +211,7 @@ export function TopBarApp({
       pageUrl: window.location.href,
     });
     setView(fresh);
+    setPrivacy(fresh.privacy);
     if (Object.keys(fresh.favicons).length > 0) {
       setFaviconsMap((prev) => ({ ...prev, ...fresh.favicons }));
     }
@@ -193,6 +246,27 @@ export function TopBarApp({
       requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }));
     }
   }, [autoFocusSearch]);
+
+  // Auto-focus and select inline rename input once when target lives on the top strip or search panel.
+  useEffect(() => {
+    if (!inlineRename) {
+      lastFocusedRenameKeyRef.current = null;
+      return;
+    }
+    const renameKey = `${inlineRename.kind}:${inlineRename.id}`;
+    if (lastFocusedRenameKeyRef.current === renameKey) {
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      const input = stripRenameInputRef.current;
+      if (input) {
+        lastFocusedRenameKeyRef.current = renameKey;
+        input.focus({ preventScroll: true });
+        input.select();
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [inlineRename?.id, inlineRename?.kind, view.toolbarItems, searchMatches]);
 
   // On-demand Background RPC search (PERF-03 + PERF-04: no full tree or pinyin-pro in content script).
   useEffect(() => {
@@ -229,7 +303,13 @@ export function TopBarApp({
   }, [folderRevision, searchQuery]);
 
   const isDismissLocked = Boolean(
-    contextMenu || editModal || searchFocused || searchQuery.trim().length > 0,
+    contextMenu ||
+      editModal ||
+      privacyModal ||
+      inlineRename ||
+      dragItem ||
+      searchFocused ||
+      searchQuery.trim().length > 0,
   );
 
   const cancelHoverDismiss = useCallback(() => {
@@ -279,8 +359,13 @@ export function TopBarApp({
         window.clearTimeout(closeTimerRef.current);
         closeTimerRef.current = null;
       }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = null;
+      }
+      clearSpringOpenTimer();
     },
-    [],
+    [clearSpringOpenTimer],
   );
 
   // Zero-delay exit on leaving TopBar/open panels + immediate click-outside dismissal.
@@ -397,9 +482,19 @@ export function TopBarApp({
       if (e.key !== 'Escape') {
         return;
       }
+      if (privacyModal) {
+        e.preventDefault();
+        setPrivacyModal(null);
+        return;
+      }
       if (editModal) {
         e.preventDefault();
         setEditModal(null);
+        return;
+      }
+      if (inlineRename) {
+        e.preventDefault();
+        setInlineRename(null);
         return;
       }
       if (contextMenu) {
@@ -437,7 +532,9 @@ export function TopBarApp({
     activeKeyboardDepth,
     contextMenu,
     editModal,
+    inlineRename,
     prefs.searchBarMode,
+    privacyModal,
     requestAnimatedClose,
     searchExpanded,
     searchQuery,
@@ -480,20 +577,23 @@ export function TopBarApp({
     searchInputRef.current?.blur();
   };
 
-  const openTopFolder = (folder: FolderTargetMeta, el: HTMLElement) => {
-    cancelHoverDismiss();
-    blurEmptySearch();
-    setContextMenu(null);
-    const rect = el.getBoundingClientRect();
-    setActiveFolder({
-      folder,
-      rect: { top: rect.top, left: rect.left, right: rect.right, bottom: rect.bottom },
-    });
-    setActiveKeyboardDepth(0);
-  };
+  const openTopFolder = useCallback(
+    (folder: FolderTargetMeta, el: HTMLElement) => {
+      cancelHoverDismiss();
+      blurEmptySearch();
+      setContextMenu(null);
+      const rect = el.getBoundingClientRect();
+      setActiveFolder({
+        folder,
+        rect: { top: rect.top, left: rect.left, right: rect.right, bottom: rect.bottom },
+      });
+      setActiveKeyboardDepth(0);
+    },
+    [cancelHoverDismiss],
+  );
 
   const handleTopBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!activeFolder) {
+    if (!activeFolder || dragItem || inlineRename) {
       return;
     }
     const target = e.target as HTMLElement | null;
@@ -549,7 +649,362 @@ export function TopBarApp({
     await refreshView();
   };
 
+  // --- Inline Rename (Privacy Alias & Newly Merged Folder) ---
+
+  const commitInlineRename = useCallback(async () => {
+    if (!inlineRename || renameCommittingRef.current) {
+      return;
+    }
+    renameCommittingRef.current = true;
+    const current = inlineRename;
+    setInlineRename(null);
+    try {
+      const trimmed = current.value.trim();
+      if (trimmed.length === 0) {
+        return;
+      }
+      if (current.kind === 'privacy' && current.canonicalUrl) {
+        const nextSummary = await sendBackgroundRequest({
+          type: 'RENAME_PRIVACY_MASK',
+          canonicalUrl: current.canonicalUrl,
+          aliasTitle: trimmed,
+        });
+        setPrivacy(nextSummary);
+        setFolderRevision((n) => n + 1);
+        return;
+      }
+      if (current.kind === 'folder') {
+        await sendBackgroundRequest({
+          type: 'RENAME_BOOKMARK_FOLDER',
+          folderId: current.id,
+          title: trimmed,
+        });
+        await refreshView();
+      }
+    } finally {
+      renameCommittingRef.current = false;
+    }
+  }, [inlineRename, refreshView]);
+
+  const cancelInlineRename = useCallback(() => {
+    setInlineRename(null);
+  }, []);
+
+  // --- Privacy Mask Actions ---
+
+  const applyMaskAndFocus = useCallback(async (bookmark: Bookmark) => {
+    const res = await sendBackgroundRequest({
+      type: 'MASK_BOOKMARK',
+      canonicalUrl: bookmark.canonicalUrl,
+    });
+    setPrivacy(res.summary);
+    setInlineRename({
+      kind: 'privacy',
+      id: bookmark.id,
+      canonicalUrl: bookmark.canonicalUrl,
+      value: res.entry.aliasTitle,
+    });
+  }, []);
+
+  const handleMarkPrivacyClick = async (bookmark: Bookmark) => {
+    setContextMenu(null);
+    if (!privacy.configured) {
+      setPrivacyModal({ mode: 'setup', bookmark });
+      return;
+    }
+    await applyMaskAndFocus(bookmark);
+  };
+
+  const handleUnmarkPrivacyClick = async (bookmark: Bookmark) => {
+    setContextMenu(null);
+    const graceActive = privacy.authPolicy === 'grace-2m' && privacy.graceUntil > Date.now();
+    if (graceActive) {
+      const res = await sendBackgroundRequest({
+        type: 'UNMASK_BOOKMARK',
+        canonicalUrl: bookmark.canonicalUrl,
+      });
+      setPrivacy(res.summary);
+      if (res.ok) {
+        return;
+      }
+    }
+    setPrivacyModal({ mode: 'verify-unmask', bookmark });
+  };
+
+  const handleEditBookmarkClick = (bookmark: Bookmark) => {
+    setContextMenu(null);
+    const masked = Boolean(privacyMasks[bookmark.canonicalUrl]);
+    const graceActive = privacy.authPolicy === 'grace-2m' && privacy.graceUntil > Date.now();
+    if (masked && !graceActive) {
+      setPrivacyModal({ mode: 'verify-edit', bookmark });
+      return;
+    }
+    setEditModal({
+      bookmark,
+      title: bookmark.title,
+      url: bookmark.url,
+    });
+  };
+
+  const handleSetupPrivacyPassword = async (password: string, bindPin: boolean) => {
+    const targetBookmark = privacyModal?.bookmark;
+    const summary = await sendBackgroundRequest({
+      type: 'SETUP_PRIVACY_PASSWORD',
+      password,
+    });
+    setPrivacy(summary);
+    if (bindPin) {
+      const pinRes = await sendBackgroundRequest({
+        type: 'START_PRIVACY_WEBAUTHN_POPUP',
+        mode: 'register',
+      });
+      setPrivacy(pinRes.summary);
+    }
+    setPrivacyModal(null);
+    if (targetBookmark) {
+      await applyMaskAndFocus(targetBookmark);
+    }
+  };
+
+  const handleVerifyPrivacyPassword = async (password: string): Promise<boolean> => {
+    if (!privacyModal) {
+      return false;
+    }
+    const { mode, bookmark } = privacyModal;
+    if (mode === 'verify-unmask') {
+      const res = await sendBackgroundRequest({
+        type: 'UNMASK_BOOKMARK',
+        canonicalUrl: bookmark.canonicalUrl,
+        password,
+      });
+      setPrivacy(res.summary);
+      if (!res.ok) {
+        return false;
+      }
+      setPrivacyModal(null);
+      return true;
+    }
+
+    const verifyRes = await sendBackgroundRequest({
+      type: 'VERIFY_PRIVACY_PASSWORD',
+      password,
+    });
+    setPrivacy(verifyRes.summary);
+    if (!verifyRes.ok) {
+      return false;
+    }
+    setPrivacyModal(null);
+    setEditModal({
+      bookmark,
+      title: bookmark.title,
+      url: bookmark.url,
+    });
+    return true;
+  };
+
+  const handleTriggerSystemPin = async (): Promise<{ readonly ok: boolean; readonly error?: string }> => {
+    if (!privacyModal) {
+      return { ok: false };
+    }
+    const { mode, bookmark } = privacyModal;
+    const res = await sendBackgroundRequest({
+      type: 'START_PRIVACY_WEBAUTHN_POPUP',
+      mode: 'verify',
+    });
+    setPrivacy(res.summary);
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: res.cancelled ? dict.privacySystemPinFailed : res.error || dict.privacySystemPinFailed,
+      };
+    }
+    if (mode === 'verify-unmask') {
+      const unmaskRes = await sendBackgroundRequest({
+        type: 'UNMASK_BOOKMARK',
+        canonicalUrl: bookmark.canonicalUrl,
+        authToken: res.authToken,
+      });
+      setPrivacy(unmaskRes.summary);
+      if (!unmaskRes.ok) {
+        return { ok: false, error: dict.privacySystemPinFailed };
+      }
+      setPrivacyModal(null);
+      return { ok: true };
+    }
+
+    setPrivacyModal(null);
+    setEditModal({
+      bookmark,
+      title: bookmark.title,
+      url: bookmark.url,
+    });
+    return { ok: true };
+  };
+
+  // --- Drag-and-Drop Handlers (ADR-0011) ---
+
+  const getDragItem = useCallback(() => dragItemRef.current, []);
+
+  const handleStartDrag = useCallback(
+    (payload: DragPayload) => {
+      cancelHoverDismiss();
+      setContextMenu(null);
+      dragItemRef.current = payload;
+      setDragItem(payload);
+    },
+    [cancelHoverDismiss],
+  );
+
+  const handleEndDrag = useCallback(() => {
+    clearSpringOpenTimer();
+    dragItemRef.current = null;
+    setDragItem(null);
+    setDropHint(null);
+  }, [clearSpringOpenTimer]);
+
+  const handleDropOnNode = useCallback(
+    async (
+      targetNode: TopBarStripItem,
+      zone: 'before' | 'after' | 'center',
+      inFolderPanel: boolean,
+    ) => {
+      const currentDrag = dragItemRef.current;
+      clearSpringOpenTimer();
+      dragItemRef.current = null;
+      setDragItem(null);
+      setDropHint(null);
+
+      if (!currentDrag || currentDrag.id === targetNode.id) {
+        return;
+      }
+
+      if (zone === 'center') {
+        if (targetNode.kind === 'folder') {
+          const res = await sendBackgroundRequest({
+            type: 'MOVE_BOOKMARK_INTO_FOLDER',
+            draggedId: currentDrag.id,
+            targetFolderId: targetNode.id,
+          });
+          if (res.moved) {
+            await refreshView();
+          }
+          return;
+        }
+        if (currentDrag.kind === 'bookmark' && targetNode.kind === 'bookmark') {
+          const created = await sendBackgroundRequest({
+            type: 'MERGE_BOOKMARKS_TO_FOLDER',
+            draggedId: currentDrag.id,
+            targetId: targetNode.id,
+            defaultTitle: dict.dndNewFolderDefault,
+          });
+          if (created) {
+            await refreshView();
+            setInlineRename({
+              kind: 'folder',
+              id: created.folderId,
+              value: created.title,
+            });
+          }
+          return;
+        }
+        return;
+      }
+
+      const res = await sendBackgroundRequest({
+        type: 'MOVE_BOOKMARK_RELATIVE',
+        draggedId: currentDrag.id,
+        targetId: targetNode.id,
+        position: zone,
+      });
+
+      if (!res.moved) {
+        return;
+      }
+
+      if (inFolderPanel && prefs.sortMode !== 'native') {
+        const updatedPrefs = await sendBackgroundRequest({
+          type: 'UPDATE_PREFERENCES',
+          patch: { sortMode: 'native' },
+        });
+        setView((prev) => ({ ...prev, preferences: updatedPrefs }));
+        pushNotice(dict.dndSwitchedToNativeToast);
+      }
+
+      await refreshView();
+    },
+    [
+      clearSpringOpenTimer,
+      dict.dndNewFolderDefault,
+      dict.dndSwitchedToNativeToast,
+      dragItem,
+      prefs.sortMode,
+      pushNotice,
+      refreshView,
+    ],
+  );
+
+  const handleStripDragOver = (node: TopBarStripItem, e: React.DragEvent<HTMLElement>) => {
+    const activeDrag = dragItemRef.current;
+    if (!activeDrag || activeDrag.id === node.id) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const zone = resolveDropZone(ratio, activeDrag.kind, node.kind);
+    setDropHint({ targetId: node.id, zone, axis: 'x' });
+
+    if (node.kind === 'folder' && zone === 'center') {
+      if (springOpenTargetIdRef.current !== node.id) {
+        clearSpringOpenTimer();
+        springOpenTargetIdRef.current = node.id;
+        const el = e.currentTarget;
+        const targetMeta: FolderTargetMeta = {
+          id: node.id,
+          folderIds: [node.id],
+          rootSlot: node.rootSlot,
+          title: node.title,
+        };
+        springOpenTimerRef.current = window.setTimeout(() => {
+          springOpenTimerRef.current = null;
+          openTopFolder(targetMeta, el);
+        }, DRAG_SPRING_OPEN_MS);
+      }
+      return;
+    }
+    if (springOpenTargetIdRef.current === node.id) {
+      clearSpringOpenTimer();
+    }
+  };
+
+  const handleStripDrop = (node: TopBarStripItem, e: React.DragEvent<HTMLElement>) => {
+    const activeDrag = dragItemRef.current;
+    if (!activeDrag || activeDrag.id === node.id) {
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    const rect = e.currentTarget.getBoundingClientRect();
+    const ratio = (e.clientX - rect.left) / Math.max(1, rect.width);
+    const zone = resolveDropZone(ratio, activeDrag.kind, node.kind);
+    handleDropOnNode(node, zone, false).catch(() => undefined);
+  };
+
+  const getStripDropClass = (targetId: string): string => {
+    if (!dropHint || dropHint.targetId !== targetId) {
+      return '';
+    }
+    if (dropHint.zone === 'center') {
+      return 'bsb-drop-center';
+    }
+    return dropHint.zone === 'before' ? 'bsb-drop-before-x' : 'bsb-drop-after-x';
+  };
+
   const showSearchInput = prefs.searchBarMode === 'input' || searchExpanded;
+  const ctxMask = retainedCtx ? privacyMasks[retainedCtx.bookmark.canonicalUrl] : undefined;
 
   return (
     <div
@@ -577,7 +1032,11 @@ export function TopBarApp({
         {/* Left Search Slot */}
         <div
           ref={searchSlotRef}
-          onMouseEnter={() => setActiveFolder(null)}
+          onMouseEnter={() => {
+            if (!dragItem) {
+              setActiveFolder(null);
+            }
+          }}
           className="shrink-0 flex items-center"
         >
           <div data-expanded={showSearchInput ? 'true' : 'false'} className="bsb-search-shell">
@@ -646,11 +1105,46 @@ export function TopBarApp({
         {/* Toolbar Native-Order Strip */}
         <div
           ref={stripScrollRef}
+          onDragOver={(e) => {
+            const toolbarParentId = view.toolbarItems[0]?.parentId;
+            if (!dragItemRef.current || !toolbarParentId || e.target !== e.currentTarget) {
+              return;
+            }
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            setDropHint(null);
+          }}
+          onDrop={(e) => {
+            const toolbarParentId = view.toolbarItems[0]?.parentId;
+            if (!dragItemRef.current || !toolbarParentId || e.target !== e.currentTarget) {
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            handleDropOnNode(
+              {
+                kind: 'folder',
+                id: toolbarParentId,
+                parentId: '',
+                rootSlot: 'toolbar',
+                title: dict.rootToolbar,
+                dateAdded: 0,
+                index: 0,
+                childCount: view.toolbarItems.length,
+              },
+              'center',
+              false,
+            ).catch(() => undefined);
+          }}
           className={`bsb-scroll flex-1 min-w-0 flex items-center gap-1 ${
             prefs.topBarRowMode === 'wrap' ? 'flex-wrap' : 'flex-nowrap overflow-x-auto overflow-y-hidden'
           }`}
         >
           {view.toolbarItems.map((node: TopBarStripItem) => {
+            const isDragging = dragItem?.id === node.id;
+            const isRenamingThis = inlineRename?.id === node.id;
+            const dropClass = getStripDropClass(node.id);
+
             if (node.kind === 'folder') {
               const isOpen = activeFolder?.folder.id === node.id;
               const targetMeta: FolderTargetMeta = {
@@ -660,56 +1154,167 @@ export function TopBarApp({
                 title: node.title,
               };
               return (
-                <button
+                <div
                   key={node.id}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   data-bsb-folder-trigger="true"
                   data-open={isOpen ? 'true' : undefined}
-                  onMouseEnter={(e) => openTopFolder(targetMeta, e.currentTarget)}
-                  onClick={(e) => openTopFolder(targetMeta, e.currentTarget)}
-                  className="bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] font-medium cursor-pointer"
+                  draggable={!isRenamingThis}
+                  onDragStart={(e) => {
+                    e.stopPropagation();
+                    e.dataTransfer.setData('text/plain', node.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    handleStartDrag({ id: node.id, kind: 'folder', parentId: node.parentId });
+                  }}
+                  onDragOver={(e) => handleStripDragOver(node, e)}
+                  onDragLeave={() => {
+                    if (springOpenTargetIdRef.current === node.id) {
+                      clearSpringOpenTimer();
+                    }
+                  }}
+                  onDrop={(e) => handleStripDrop(node, e)}
+                  onDragEnd={handleEndDrag}
+                  onMouseEnter={(e) => {
+                    if (!dragItem && !inlineRename) {
+                      openTopFolder(targetMeta, e.currentTarget);
+                    }
+                  }}
+                  onClick={(e) => {
+                    if (isRenamingThis) {
+                      return;
+                    }
+                    openTopFolder(targetMeta, e.currentTarget);
+                  }}
+                  className={`bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] font-medium cursor-pointer ${
+                    isDragging ? 'bsb-dragging' : ''
+                  } ${dropClass}`}
                 >
                   <FolderIcon size={14} className="shrink-0 text-[var(--bsb-accent)]" />
-                  <span className="max-w-[152px] truncate">{node.title}</span>
-                </button>
+                  {isRenamingThis && inlineRename?.kind === 'folder' ? (
+                    <input
+                      ref={stripRenameInputRef}
+                      type="text"
+                      value={inlineRename.value}
+                      onClick={(e) => e.stopPropagation()}
+                      onMouseDown={(e) => e.stopPropagation()}
+                      onChange={(e) => setInlineRename({ ...inlineRename, value: e.target.value })}
+                      onBlur={() => {
+                        commitInlineRename().catch(() => undefined);
+                      }}
+                      onKeyDown={(e) => {
+                        e.stopPropagation();
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          commitInlineRename().catch(() => undefined);
+                          return;
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          cancelInlineRename();
+                        }
+                      }}
+                      style={{
+                        backgroundColor: 'var(--bsb-surface-solid)',
+                        borderColor: 'var(--bsb-accent)',
+                      }}
+                      className="w-[128px] h-6 px-1.5 rounded border text-[12px] font-medium text-[var(--bsb-fg)] outline-none"
+                    />
+                  ) : (
+                    <span className="max-w-[152px] truncate">{node.title}</span>
+                  )}
+                </div>
               );
             }
 
+            const mask = privacyMasks[node.canonicalUrl];
+            const displayTitle = mask ? mask.aliasTitle : node.title;
             return (
-              <button
+              <div
                 key={node.id}
-                type="button"
-                title={`${node.title}\n${node.url}`}
+                role="button"
+                tabIndex={0}
+                title={mask ? displayTitle : `${node.title}\n${node.url}`}
+                draggable={!isRenamingThis}
+                onDragStart={(e) => {
+                  e.stopPropagation();
+                  e.dataTransfer.setData('text/plain', node.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                  handleStartDrag({ id: node.id, kind: 'bookmark', parentId: node.parentId });
+                }}
+                onDragOver={(e) => handleStripDragOver(node, e)}
+                onDrop={(e) => handleStripDrop(node, e)}
+                onDragEnd={handleEndDrag}
                 onMouseEnter={() => {
-                  setActiveFolder(null);
-                  blurEmptySearch();
+                  if (!dragItem && !inlineRename) {
+                    setActiveFolder(null);
+                    blurEmptySearch();
+                  }
                 }}
                 onClick={(e) => {
+                  if (isRenamingThis) {
+                    return;
+                  }
                   e.preventDefault();
                   handleOpenBookmark(node, e.ctrlKey || e.metaKey ? 'background-tab' : 'new-tab');
                 }}
                 onAuxClick={(e) => {
-                  if (e.button === 1) {
-                    e.preventDefault();
-                    handleOpenBookmark(node, 'background-tab');
+                  if (isRenamingThis || e.button !== 1) {
+                    return;
                   }
+                  e.preventDefault();
+                  handleOpenBookmark(node, 'background-tab');
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
                   setContextMenu({ bookmark: node, x: e.clientX, y: e.clientY });
                 }}
-                className="bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] cursor-pointer"
+                className={`bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] cursor-pointer ${
+                  isDragging ? 'bsb-dragging' : ''
+                } ${dropClass}`}
               >
                 <BookmarkIcon
                   url={node.url}
-                  title={node.title}
+                  title={displayTitle}
                   cachedFavicons={faviconsMap}
                   isFirefox={view.isFirefox}
                   size={15}
+                  privacyMask={mask}
                 />
-                <span className="max-w-[144px] truncate">{node.title}</span>
-              </button>
+                {isRenamingThis && inlineRename?.kind === 'privacy' ? (
+                  <input
+                    ref={stripRenameInputRef}
+                    type="text"
+                    value={inlineRename.value}
+                    onClick={(e) => e.stopPropagation()}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onChange={(e) => setInlineRename({ ...inlineRename, value: e.target.value })}
+                    onBlur={() => {
+                      commitInlineRename().catch(() => undefined);
+                    }}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitInlineRename().catch(() => undefined);
+                        return;
+                      }
+                      if (e.key === 'Escape') {
+                        e.preventDefault();
+                        cancelInlineRename();
+                      }
+                    }}
+                    style={{
+                      backgroundColor: 'var(--bsb-surface-solid)',
+                      borderColor: 'var(--bsb-accent)',
+                    }}
+                    className="w-[128px] h-6 px-1.5 rounded border text-[12px] font-medium text-[var(--bsb-fg)] outline-none"
+                  />
+                ) : (
+                  <span className="max-w-[144px] truncate">{displayTitle}</span>
+                )}
+              </div>
             );
           })}
         </div>
@@ -721,6 +1326,7 @@ export function TopBarApp({
               <div style={{ backgroundColor: 'var(--bsb-border)' }} className="w-px h-5 mx-0.5" />
               {view.trailingRoots.map((root) => {
                 const targetId = `slot:${root.slot}`;
+                const primaryFolderId = root.folderIds[0];
                 const isOpen = activeFolder?.folder.id === targetId;
                 const targetMeta: FolderTargetMeta = {
                   id: targetId,
@@ -728,15 +1334,66 @@ export function TopBarApp({
                   rootSlot: root.slot,
                   title: root.title,
                 };
+                const isDropTarget = dropHint?.targetId === targetId && dropHint.zone === 'center';
                 return (
                   <button
                     key={root.slot}
                     type="button"
                     data-bsb-folder-trigger="true"
                     data-open={isOpen ? 'true' : undefined}
-                    onMouseEnter={(e) => openTopFolder(targetMeta, e.currentTarget)}
+                    onDragOver={(e) => {
+                      if (!dragItemRef.current || !primaryFolderId) {
+                        return;
+                      }
+                      e.preventDefault();
+                      e.stopPropagation();
+                      e.dataTransfer.dropEffect = 'move';
+                      setDropHint({ targetId, zone: 'center', axis: 'x' });
+                      if (springOpenTargetIdRef.current !== targetId) {
+                        clearSpringOpenTimer();
+                        springOpenTargetIdRef.current = targetId;
+                        const el = e.currentTarget;
+                        springOpenTimerRef.current = window.setTimeout(() => {
+                          springOpenTimerRef.current = null;
+                          openTopFolder(targetMeta, el);
+                        }, DRAG_SPRING_OPEN_MS);
+                      }
+                    }}
+                    onDragLeave={() => {
+                      if (springOpenTargetIdRef.current === targetId) {
+                        clearSpringOpenTimer();
+                      }
+                    }}
+                    onDrop={(e) => {
+                      if (!dragItemRef.current || !primaryFolderId) {
+                        return;
+                      }
+                      e.preventDefault();
+                      e.stopPropagation();
+                      handleDropOnNode(
+                        {
+                          kind: 'folder',
+                          id: primaryFolderId,
+                          parentId: '',
+                          rootSlot: root.slot,
+                          title: root.title,
+                          dateAdded: 0,
+                          index: 0,
+                          childCount: root.itemCount,
+                        },
+                        'center',
+                        false,
+                      ).catch(() => undefined);
+                    }}
+                    onMouseEnter={(e) => {
+                      if (!dragItem && !inlineRename) {
+                        openTopFolder(targetMeta, e.currentTarget);
+                      }
+                    }}
                     onClick={(e) => openTopFolder(targetMeta, e.currentTarget)}
-                    className="bsb-topbar-root h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer"
+                    className={`bsb-topbar-root h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer ${
+                      isDropTarget ? 'bsb-drop-center' : ''
+                    }`}
                   >
                     <FolderIcon size={13} />
                     <span>{root.title}</span>
@@ -750,7 +1407,11 @@ export function TopBarApp({
 
           <button
             type="button"
-            onMouseEnter={() => setActiveFolder(null)}
+            onMouseEnter={() => {
+              if (!dragItem) {
+                setActiveFolder(null);
+              }
+            }}
             onClick={handleBookmarkCurrentPage}
             title={dict.bookmarkCurrentPage}
             data-saved={view.currentPageSaved || justBookmarked ? 'true' : undefined}
@@ -764,7 +1425,11 @@ export function TopBarApp({
 
           <button
             type="button"
-            onMouseEnter={() => setActiveFolder(null)}
+            onMouseEnter={() => {
+              if (!dragItem) {
+                setActiveFolder(null);
+              }
+            }}
             onClick={() => {
               sendBackgroundRequest({ type: 'OPEN_WORKBENCH', hash: 'library' }).catch(() => undefined);
               requestAnimatedClose('explicit');
@@ -777,26 +1442,63 @@ export function TopBarApp({
         </div>
       </div>
 
+      {/* Transient TopBar Feedback Toast (e.g. switched to Native Order after manual reorder) */}
+      {toastPresence.mounted && retainedToast ? (
+        <div
+          data-bsb-motion="banner"
+          data-bsb-state={toastPresence.state}
+          style={{
+            top: topBarBottom + 10,
+            zIndex: 2147483646,
+            backgroundColor: 'var(--bsb-surface-solid)',
+            borderColor: 'var(--bsb-border-strong)',
+            boxShadow: 'var(--bsb-shadow)',
+          }}
+          className="bsb-motion pointer-events-none fixed left-1/2 -translate-x-1/2 px-3.5 py-1.5 rounded-full border text-[12px] font-medium text-[var(--bsb-fg)] whitespace-nowrap"
+        >
+          {retainedToast}
+        </div>
+      ) : null}
+
       {/* Multi-column Folder Panel + Recursive Click-to-Toggle SubfolderFlyouts */}
       {folderPresence.mounted && retainedFolder ? (
         <div className="pointer-events-auto" onMouseEnter={cancelHoverDismiss}>
           <FolderPanel
-            key={`${retainedFolder.folder.id}:${folderRevision}`}
+            key={retainedFolder.folder.id}
             folder={retainedFolder.folder}
             depth={0}
+            revision={folderRevision}
             anchorRect={retainedFolder.rect}
             topBarBottom={topBarBottom}
             sortMode={prefs.sortMode}
             liveStats={statsMap}
             favicons={faviconsMap}
+            privacyMasks={privacyMasks}
             isFirefox={view.isFirefox}
             locale={prefs.locale}
             activeKeyboardDepth={activeKeyboardDepth}
+            inlineRename={inlineRename}
+            dragItem={dragItem}
+            getDragItem={getDragItem}
+            dropHint={dropHint}
             loadFolderChildren={loadFolderChildren}
             getCachedFolderChildren={getCachedFolderChildren}
             onFocusDepthChange={setActiveKeyboardDepth}
             onOpenBookmark={handleOpenBookmark}
             onContextMenuBookmark={(bookmark, x, y) => setContextMenu({ bookmark, x, y })}
+            onChangeInlineRename={(value) => {
+              setInlineRename((prev) => (prev ? { ...prev, value } : null));
+            }}
+            onCommitInlineRename={() => {
+              commitInlineRename().catch(() => undefined);
+            }}
+            onCancelInlineRename={cancelInlineRename}
+            onStartDrag={handleStartDrag}
+            onUpdateDropHint={setDropHint}
+            onDropOnNode={(node, zone, inPanel) => {
+              handleDropOnNode(node, zone, inPanel).catch(() => undefined);
+            }}
+            onEndDrag={handleEndDrag}
             onCloseSelf={() => {
               setActiveFolder(null);
               setActiveKeyboardDepth(-1);
@@ -852,20 +1554,30 @@ export function TopBarApp({
               className="bsb-scroll overflow-y-auto p-2.5 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-1.5"
             >
               {searchMatches.map((entry) => {
+                const mask = privacyMasks[entry.bookmark.canonicalUrl];
+                const displayTitle = mask ? mask.aliasTitle : entry.bookmark.title;
+                const isRenamingThis =
+                  inlineRename?.kind === 'privacy' && inlineRename.id === entry.bookmark.id;
                 const visits = getTotalVisits(statsMap[entry.bookmark.canonicalUrl]);
                 return (
-                  <button
+                  <div
                     key={entry.bookmark.id}
-                    type="button"
+                    role="button"
+                    tabIndex={0}
+                    title={mask ? displayTitle : `${entry.bookmark.title}\n${entry.bookmark.url}`}
                     onClick={(e) => {
+                      if (isRenamingThis) {
+                        return;
+                      }
                       e.preventDefault();
                       handleOpenBookmark(entry.bookmark, e.ctrlKey || e.metaKey ? 'background-tab' : 'new-tab');
                     }}
                     onAuxClick={(e) => {
-                      if (e.button === 1) {
-                        e.preventDefault();
-                        handleOpenBookmark(entry.bookmark, 'background-tab');
+                      if (isRenamingThis || e.button !== 1) {
+                        return;
                       }
+                      e.preventDefault();
+                      handleOpenBookmark(entry.bookmark, 'background-tab');
                     }}
                     onContextMenu={(e) => {
                       e.preventDefault();
@@ -876,15 +1588,47 @@ export function TopBarApp({
                   >
                     <BookmarkIcon
                       url={entry.bookmark.url}
-                      title={entry.bookmark.title}
+                      title={displayTitle}
                       cachedFavicons={faviconsMap}
                       isFirefox={view.isFirefox}
                       size={16}
+                      privacyMask={mask}
                     />
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-[12.5px] font-medium text-[var(--bsb-fg)]">
-                        {entry.bookmark.title}
-                      </span>
+                      {isRenamingThis && inlineRename ? (
+                        <input
+                          ref={stripRenameInputRef}
+                          type="text"
+                          value={inlineRename.value}
+                          onClick={(e) => e.stopPropagation()}
+                          onMouseDown={(e) => e.stopPropagation()}
+                          onChange={(e) => setInlineRename({ ...inlineRename, value: e.target.value })}
+                          onBlur={() => {
+                            commitInlineRename().catch(() => undefined);
+                          }}
+                          onKeyDown={(e) => {
+                            e.stopPropagation();
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitInlineRename().catch(() => undefined);
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              cancelInlineRename();
+                            }
+                          }}
+                          style={{
+                            backgroundColor: 'var(--bsb-surface-solid)',
+                            borderColor: 'var(--bsb-accent)',
+                          }}
+                          className="w-full min-w-0 h-5 px-1.5 rounded border text-[12px] font-medium text-[var(--bsb-fg)] outline-none"
+                        />
+                      ) : (
+                        <span className="block truncate text-[12.5px] font-medium text-[var(--bsb-fg)]">
+                          {displayTitle}
+                        </span>
+                      )}
                       <span className="mt-0.5 flex items-center gap-2 text-[10.5px] text-[var(--bsb-muted)]">
                         <span className="truncate">{entry.folderLabel}</span>
                         {visits > 0 ? (
@@ -894,7 +1638,7 @@ export function TopBarApp({
                         ) : null}
                       </span>
                     </span>
-                  </button>
+                  </div>
                 );
               })}
             </div>
@@ -911,14 +1655,14 @@ export function TopBarApp({
           onClick={(e) => e.stopPropagation()}
           style={{
             position: 'fixed',
-            top: Math.min(retainedCtx.y, window.innerHeight - 230),
-            left: Math.min(retainedCtx.x, window.innerWidth - 210),
+            top: Math.min(retainedCtx.y, window.innerHeight - 280),
+            left: Math.min(retainedCtx.x, window.innerWidth - 216),
             zIndex: 2147483647,
             backgroundColor: 'var(--bsb-surface-solid)',
             borderColor: 'var(--bsb-border-strong)',
             boxShadow: 'var(--bsb-shadow)',
           }}
-          className="bsb-motion pointer-events-auto w-[200px] rounded-xl border p-1.5 text-[12px] text-[var(--bsb-fg)] space-y-0.5"
+          className="bsb-motion pointer-events-auto w-[208px] rounded-xl border p-1.5 text-[12px] text-[var(--bsb-fg)] space-y-0.5"
         >
           <button
             type="button"
@@ -942,28 +1686,67 @@ export function TopBarApp({
             <ExternalLink size={13} className="text-[var(--bsb-muted)]" />
             <span>{dict.ctxOpenBackground}</span>
           </button>
-          <button
-            type="button"
-            onClick={() => {
-              navigator.clipboard.writeText(retainedCtx.bookmark.url).catch(() => undefined);
-              setContextMenu(null);
-            }}
-            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
-          >
-            <Copy size={13} className="text-[var(--bsb-muted)]" />
-            <span>{dict.ctxCopyUrl}</span>
-          </button>
+          {!ctxMask ? (
+            <button
+              type="button"
+              onClick={() => {
+                navigator.clipboard.writeText(retainedCtx.bookmark.url).catch(() => undefined);
+                setContextMenu(null);
+              }}
+              className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+            >
+              <Copy size={13} className="text-[var(--bsb-muted)]" />
+              <span>{dict.ctxCopyUrl}</span>
+            </button>
+          ) : null}
+
           <div style={{ backgroundColor: 'var(--bsb-border)' }} className="h-px my-1" />
+
+          {ctxMask ? (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  setContextMenu(null);
+                  setInlineRename({
+                    kind: 'privacy',
+                    id: retainedCtx.bookmark.id,
+                    canonicalUrl: retainedCtx.bookmark.canonicalUrl,
+                    value: ctxMask.aliasTitle,
+                  });
+                }}
+                className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+              >
+                <Pencil size={13} className="text-[var(--bsb-muted)]" />
+                <span>{dict.ctxRenamePrivacy}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleUnmarkPrivacyClick(retainedCtx.bookmark).catch(() => undefined);
+                }}
+                className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+              >
+                <Eye size={13} className="text-[var(--bsb-accent)]" />
+                <span>{dict.ctxUnmarkPrivacy}</span>
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                handleMarkPrivacyClick(retainedCtx.bookmark).catch(() => undefined);
+              }}
+              className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+            >
+              <EyeOff size={13} className="text-[var(--bsb-accent)]" />
+              <span>{dict.ctxMarkPrivacy}</span>
+            </button>
+          )}
+
           <button
             type="button"
-            onClick={() => {
-              setEditModal({
-                bookmark: retainedCtx.bookmark,
-                title: retainedCtx.bookmark.title,
-                url: retainedCtx.bookmark.url,
-              });
-              setContextMenu(null);
-            }}
+            onClick={() => handleEditBookmarkClick(retainedCtx.bookmark)}
             className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
           >
             <Pencil size={13} className="text-[var(--bsb-muted)]" />
@@ -1079,6 +1862,20 @@ export function TopBarApp({
           </form>
         </div>
       ) : null}
+
+      {/* Privacy Password / System PIN Modal */}
+      <PrivacyAuthModal
+        open={privacyModal !== null}
+        mode={privacyModal?.mode ?? 'verify-unmask'}
+        locale={prefs.locale}
+        webAuthnBound={privacy.webAuthnBound}
+        showBindPinOption={!view.isFirefox}
+        onSetupPassword={handleSetupPrivacyPassword}
+        onVerifyPassword={handleVerifyPrivacyPassword}
+        onTriggerSystemPin={handleTriggerSystemPin}
+        onClose={() => setPrivacyModal(null)}
+        onMouseEnter={cancelHoverDismiss}
+      />
     </div>
   );
 }

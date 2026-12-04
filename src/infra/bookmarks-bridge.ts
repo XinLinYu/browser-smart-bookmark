@@ -2851,3 +2851,163 @@ export async function restoreTrashSnapshot(snapshot: TrashSnapshot, locale: Loca
     restoreTrashSnapshotInternal(snapshot, locale),
   );
 }
+
+// --- Explicit Drag-and-Drop Native Mutations (ADR-0011) ---
+
+export async function isDescendantBookmarkNode(
+  nodeId: string,
+  potentialAncestorId: string,
+): Promise<boolean> {
+  if (nodeId === potentialAncestorId) {
+    return true;
+  }
+  let currentId: string | undefined = nodeId;
+  const visited = new Set<string>();
+  while (currentId && !visited.has(currentId)) {
+    visited.add(currentId);
+    let nodes: NativeNode[];
+    try {
+      nodes = (await browser.bookmarks.get(currentId)) as NativeNode[];
+    } catch {
+      return false;
+    }
+    const parentId = nodes[0]?.parentId;
+    if (!parentId) {
+      return false;
+    }
+    if (parentId === potentialAncestorId) {
+      return true;
+    }
+    currentId = parentId;
+  }
+  return false;
+}
+
+export async function moveBookmarkNodeRelative(
+  draggedId: string,
+  targetId: string,
+  position: 'before' | 'after',
+): Promise<boolean> {
+  if (draggedId === targetId) {
+    return false;
+  }
+  const [draggedList, targetList] = (await Promise.all([
+    browser.bookmarks.get(draggedId),
+    browser.bookmarks.get(targetId),
+  ])) as [NativeNode[], NativeNode[]];
+  const dragged = draggedList[0];
+  const target = targetList[0];
+  if (!dragged || !target || !target.parentId) {
+    return false;
+  }
+  if (!dragged.url && (await isDescendantBookmarkNode(target.parentId, draggedId))) {
+    return false;
+  }
+
+  const siblings = (await browser.bookmarks.getChildren(target.parentId)) as NativeNode[];
+  const targetPos = siblings.findIndex((item) => item.id === targetId);
+  if (targetPos < 0) {
+    return false;
+  }
+
+  const rawSlot = position === 'before' ? targetPos : targetPos + 1;
+  const sameParent = dragged.parentId === target.parentId;
+  let moveIndex = rawSlot;
+
+  if (sameParent) {
+    const oldPos = siblings.findIndex((item) => item.id === draggedId);
+    if (oldPos < 0 || oldPos === rawSlot || oldPos + 1 === rawSlot) {
+      return false;
+    }
+    if (isFirefoxRuntime() && oldPos < rawSlot) {
+      moveIndex = rawSlot - 1;
+    }
+  }
+
+  await browser.bookmarks.move(draggedId, {
+    parentId: target.parentId,
+    index: Math.max(0, moveIndex),
+  });
+  return true;
+}
+
+export async function moveBookmarkNodeIntoFolder(
+  draggedId: string,
+  targetFolderId: string,
+): Promise<boolean> {
+  if (draggedId === targetFolderId) {
+    return false;
+  }
+  const [draggedList, folderList] = (await Promise.all([
+    browser.bookmarks.get(draggedId),
+    browser.bookmarks.get(targetFolderId),
+  ])) as [NativeNode[], NativeNode[]];
+  const dragged = draggedList[0];
+  const folder = folderList[0];
+  if (!dragged || !folder || typeof folder.url === 'string') {
+    return false;
+  }
+  if (dragged.parentId === targetFolderId) {
+    return false;
+  }
+  if (!dragged.url && (await isDescendantBookmarkNode(targetFolderId, draggedId))) {
+    return false;
+  }
+
+  await browser.bookmarks.move(draggedId, { parentId: targetFolderId });
+  return true;
+}
+
+export async function mergeBookmarksIntoNewFolder(
+  draggedId: string,
+  targetId: string,
+  defaultTitle: string,
+): Promise<{ readonly folderId: string; readonly parentId: string; readonly title: string } | null> {
+  if (draggedId === targetId) {
+    return null;
+  }
+  const [draggedList, targetList] = (await Promise.all([
+    browser.bookmarks.get(draggedId),
+    browser.bookmarks.get(targetId),
+  ])) as [NativeNode[], NativeNode[]];
+  const dragged = draggedList[0];
+  const target = targetList[0];
+  if (
+    !dragged ||
+    !target ||
+    !target.parentId ||
+    typeof dragged.url !== 'string' ||
+    typeof target.url !== 'string'
+  ) {
+    return null;
+  }
+
+  const targetParentId = target.parentId;
+  const folderTitle = defaultTitle.trim() || 'New Folder';
+
+  return runInBookmarkBatch(async () => {
+    const siblings = (await browser.bookmarks.getChildren(targetParentId)) as NativeNode[];
+    const targetPos = siblings.findIndex((item) => item.id === targetId);
+    const created = (await browser.bookmarks.create({
+      parentId: targetParentId,
+      ...(targetPos >= 0 ? { index: targetPos } : {}),
+      title: folderTitle,
+    })) as NativeNode;
+    await browser.bookmarks.move(targetId, { parentId: created.id, index: 0 });
+    await browser.bookmarks.move(draggedId, { parentId: created.id, index: 1 });
+    return {
+      folderId: created.id,
+      parentId: targetParentId,
+      title: created.title || folderTitle,
+    };
+  });
+}
+
+export async function renameBookmarkFolder(folderId: string, nextTitle: string): Promise<boolean> {
+  const trimmed = nextTitle.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  await browser.bookmarks.update(folderId, { title: trimmed });
+  return true;
+}

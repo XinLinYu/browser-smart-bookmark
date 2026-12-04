@@ -23,6 +23,7 @@ import { browser } from 'wxt/browser';
 import {
   ColumnsSortStage,
   HeroStage,
+  HideNativeBarStage,
   InstantAccessStage,
   TopBarStage,
   WorkbenchStage,
@@ -40,10 +41,16 @@ import {
 import { getDict } from '../../src/i18n';
 import { isFirefoxRuntime } from '../../src/infra/favicon';
 import { sendBackgroundRequest } from '../../src/infra/messaging';
-import { getPreferences, updatePreferences } from '../../src/infra/storage';
+import {
+  getOnboardingNativeBarConfirmed,
+  getPreferences,
+  setOnboardingNativeBarConfirmed,
+  updatePreferences,
+} from '../../src/infra/storage';
 import { Presence, useAnimatedKey } from '../../src/components/motion/Presence';
 
-const TOTAL_STEPS = 5;
+const HIDE_NATIVE_BAR_STEP = 4;
+const TOTAL_STEPS = 6;
 
 function resolveTheme(mode: ThemeMode): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') {
@@ -71,10 +78,14 @@ export function WelcomeApp() {
   const [accessPaused, setAccessPaused] = useState(false);
   const [workbenchTab, setWorkbenchTab] = useState<0 | 1 | 2>(0);
   const [workbenchPaused, setWorkbenchPaused] = useState(false);
+  const [nativeBarUnlocked, setNativeBarUnlocked] = useState(false);
+  const [hideBarCelebrateSeq, setHideBarCelebrateSeq] = useState(0);
   const [previewVisible, setPreviewVisible] = useState(false);
   const previewTimerRef = useRef<number | null>(null);
 
   const firefox = isFirefoxRuntime();
+  const isMac =
+    typeof navigator !== 'undefined' && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
   const dict = getDict(preferences.locale);
   const theme = resolveTheme(preferences.theme);
   const logoUrl = getBrandLogoUrl();
@@ -92,6 +103,14 @@ export function WelcomeApp() {
       .then((loaded) => setPreferences(loaded))
       .catch(() => undefined);
 
+    getOnboardingNativeBarConfirmed()
+      .then((confirmed) => {
+        if (confirmed) {
+          setNativeBarUnlocked(true);
+        }
+      })
+      .catch(() => undefined);
+
     if (firefox && browser.permissions?.contains) {
       browser.permissions
         .contains({ origins: ['http://*/*', 'https://*/*'] })
@@ -100,6 +119,33 @@ export function WelcomeApp() {
     }
   }, [firefox]);
 
+  // Heuristic viewport-height detection when user hides the native bookmarks bar during Step 4.
+  useEffect(() => {
+    if (step !== HIDE_NATIVE_BAR_STEP || nativeBarUnlocked) {
+      return;
+    }
+    let baselineInner = window.innerHeight;
+    let baselineOuter = window.outerHeight;
+
+    const onResize = () => {
+      const outerDiff = Math.abs(window.outerHeight - baselineOuter);
+      const innerGain = window.innerHeight - baselineInner;
+      if (outerDiff <= 4 && innerGain >= 20 && innerGain <= 72) {
+        setNativeBarUnlocked(true);
+        setHideBarCelebrateSeq((n) => n + 1);
+        setOnboardingNativeBarConfirmed(true).catch(() => undefined);
+        return;
+      }
+      if (outerDiff > 4 || innerGain < -16) {
+        baselineInner = window.innerHeight;
+        baselineOuter = window.outerHeight;
+      }
+    };
+
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [nativeBarUnlocked, step]);
+
   useEffect(() => {
     if (step === 3 && !accessPaused) {
       const id = window.setInterval(() => {
@@ -107,7 +153,7 @@ export function WelcomeApp() {
       }, 4800);
       return () => window.clearInterval(id);
     }
-    if (step === 4 && !workbenchPaused) {
+    if (step === 5 && !workbenchPaused) {
       const id = window.setInterval(() => {
         setWorkbenchTab((curr) => ((curr + 1) % 3) as 0 | 1 | 2);
       }, 4800);
@@ -116,9 +162,14 @@ export function WelcomeApp() {
     return undefined;
   }, [step, accessPaused, workbenchPaused]);
 
+  const isNextBlocked = step === HIDE_NATIVE_BAR_STEP && !nativeBarUnlocked;
+
   const goNext = useCallback(() => {
+    if (isNextBlocked) {
+      return;
+    }
     setStep((curr) => Math.min(TOTAL_STEPS - 1, curr + 1));
-  }, []);
+  }, [isNextBlocked]);
 
   const goPrev = useCallback(() => {
     setStep((curr) => Math.max(0, curr - 1));
@@ -190,6 +241,7 @@ export function WelcomeApp() {
     dict.welcomeStep2Nav,
     dict.welcomeStep3Nav,
     dict.welcomeStep4Nav,
+    dict.welcomeStepHideBarNav,
     dict.welcomeStep5Nav,
   ];
 
@@ -244,11 +296,17 @@ export function WelcomeApp() {
           {stepNavLabels.map((label, idx) => {
             const active = idx === step;
             const visited = idx < step;
+            const locked = idx > HIDE_NATIVE_BAR_STEP && !nativeBarUnlocked;
             return (
               <button
                 key={label}
                 type="button"
-                onClick={() => setStep(idx)}
+                disabled={locked}
+                onClick={() => {
+                  if (!locked) {
+                    setStep(idx);
+                  }
+                }}
                 style={{
                   backgroundColor: active
                     ? 'var(--bsb-accent-soft)'
@@ -259,7 +317,7 @@ export function WelcomeApp() {
                   color: active ? 'var(--bsb-accent)' : visited ? 'var(--bsb-fg)' : 'var(--bsb-muted)',
                   transition: 'all 320ms var(--bsb-ease-spring)',
                 }}
-                className="px-3.5 py-1.5 rounded-full border text-[12.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer hover:border-[var(--bsb-border-strong)]"
+                className="px-3.5 py-1.5 rounded-full border text-[12.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer hover:border-[var(--bsb-border-strong)] disabled:opacity-45 disabled:cursor-not-allowed"
               >
                 <span
                   style={{
@@ -577,8 +635,52 @@ export function WelcomeApp() {
               </>
             ) : null}
 
-            {/* Step 4: Workbench */}
-            {displayedStep === 4 ? (
+            {/* Step 4: Hide Built-in Browser Bookmarks Bar */}
+            {displayedStep === HIDE_NATIVE_BAR_STEP ? (
+              <>
+                <div className="space-y-3">
+                  <h1 className="bsb-ob-rise bsb-ob-d1 m-0 text-[30px] sm:text-[38px] font-bold tracking-[-0.025em] leading-[1.18]">
+                    {dict.welcomeStepHideBarTitle}
+                  </h1>
+                  <p className="bsb-ob-rise bsb-ob-d2 m-0 text-[15px] leading-relaxed text-[var(--bsb-muted)]">
+                    {dict.welcomeStepHideBarDesc}
+                  </p>
+                </div>
+
+                <div
+                  style={{ backgroundColor: 'var(--bsb-surface-solid)', borderColor: 'var(--bsb-border)' }}
+                  className="bsb-ob-rise bsb-ob-d3 rounded-2xl border p-5 space-y-3"
+                >
+                  <div className="inline-flex items-center gap-2 text-[14px] font-semibold">
+                    <Keyboard size={16} className="text-[var(--bsb-accent)]" />
+                    <span className="font-mono">
+                      {isMac ? dict.welcomeStepHideBarShortcutMac : dict.welcomeStepHideBarShortcutWin}
+                    </span>
+                  </div>
+
+                  <p className="m-0 text-[13px] text-[var(--bsb-muted)] leading-relaxed">
+                    {nativeBarUnlocked ? dict.welcomeStepHideBarDoneHint : dict.welcomeStepHideBarKeyHint}
+                  </p>
+                </div>
+
+                {!nativeBarUnlocked ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNativeBarUnlocked(true);
+                      setHideBarCelebrateSeq((n) => n + 1);
+                      setOnboardingNativeBarConfirmed(true).catch(() => undefined);
+                    }}
+                    className="bsb-ob-rise bsb-ob-d4 text-[12.5px] text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] underline underline-offset-4 cursor-pointer transition-colors"
+                  >
+                    {dict.welcomeStepHideBarAlreadyHidden}
+                  </button>
+                ) : null}
+              </>
+            ) : null}
+
+            {/* Step 5: Workbench */}
+            {displayedStep === 5 ? (
               <>
                 <div className="space-y-3">
                   <h1 className="bsb-ob-rise bsb-ob-d1 m-0 text-[30px] sm:text-[38px] font-bold tracking-[-0.025em] leading-[1.18]">
@@ -653,7 +755,15 @@ export function WelcomeApp() {
                 }}
               />
             ) : null}
-            {displayedStep === 4 ? (
+            {displayedStep === HIDE_NATIVE_BAR_STEP ? (
+              <HideNativeBarStage
+                locale={preferences.locale}
+                isMac={isMac}
+                unlocked={nativeBarUnlocked}
+                celebrateSeq={hideBarCelebrateSeq}
+              />
+            ) : null}
+            {displayedStep === 5 ? (
               <WorkbenchStage
                 locale={preferences.locale}
                 activeTab={workbenchTab}
@@ -692,15 +802,23 @@ export function WelcomeApp() {
 
         <div className="flex flex-wrap items-center gap-3">
           {step < TOTAL_STEPS - 1 ? (
-            <button
-              type="button"
-              onClick={goNext}
-              style={{ backgroundColor: 'var(--bsb-accent)', color: 'var(--bsb-accent-fg)' }}
-              className="bsb-btn h-11 px-6 rounded-xl text-[13.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer"
-            >
-              <span>{dict.welcomeNext}</span>
-              <ArrowRight size={16} />
-            </button>
+            <>
+              {isNextBlocked ? (
+                <span className="text-[12px] text-[var(--bsb-muted)]">
+                  {dict.welcomeStepHideBarLockedHint}
+                </span>
+              ) : null}
+              <button
+                type="button"
+                disabled={isNextBlocked}
+                onClick={goNext}
+                style={{ backgroundColor: 'var(--bsb-accent)', color: 'var(--bsb-accent-fg)' }}
+                className="bsb-btn h-11 px-6 rounded-xl text-[13.5px] font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                <span>{dict.welcomeNext}</span>
+                <ArrowRight size={16} />
+              </button>
+            </>
           ) : (
             <>
               <button

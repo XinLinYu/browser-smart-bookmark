@@ -264,6 +264,7 @@ export default defineContentScript({
     };
 
     const stopWatch = onTopBarHotzoneConfigChanged(async () => {
+      clearPrefetch();
       const next = await getTopBarHotzoneConfig();
       preferences = next.preferences;
       blocklist = next.blocklist;

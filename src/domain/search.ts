@@ -1,6 +1,6 @@
 import { pinyin } from 'pinyin-pro';
 import { getTotalVisits } from './stats';
-import type { CanonicalUrl, FlatBookmarkEntry, UrlStats } from './types';
+import type { CanonicalUrl, FlatBookmarkEntry, PrivacyMaskEntry, UrlStats } from './types';
 
 interface PinyinCacheEntry {
   readonly title: string;
@@ -45,6 +45,7 @@ export function searchBookmarks(
   rawQuery: string,
   statsMap: Record<CanonicalUrl, UrlStats>,
   limit: number = 200,
+  privacyMasks?: Record<CanonicalUrl, PrivacyMaskEntry>,
 ): SearchMatch[] {
   const query = rawQuery.trim().toLowerCase();
   if (query.length === 0) {
@@ -55,10 +56,12 @@ export function searchBookmarks(
   const matches: SearchMatch[] = [];
 
   for (const entry of entries) {
-    const titleLower = entry.bookmark.title.toLowerCase();
-    const urlLower = entry.bookmark.url.toLowerCase();
+    const mask = privacyMasks?.[entry.bookmark.canonicalUrl];
+    const searchableTitle = mask ? mask.aliasTitle : entry.bookmark.title;
+    const titleLower = searchableTitle.toLowerCase();
+    const urlLower = mask ? '' : entry.bookmark.url.toLowerCase();
     const folderLower = entry.folderLabel.toLowerCase();
-    const titlePinyin = getPinyinForText(`t:${entry.bookmark.id}`, entry.bookmark.title);
+    const titlePinyin = getPinyinForText(`t:${entry.bookmark.id}:${mask ? 'm' : 'n'}`, searchableTitle);
     const folderPinyin = getPinyinForText(`f:${entry.folderLabel}`, entry.folderLabel);
 
     let score = 0;
@@ -81,7 +84,7 @@ export function searchBookmarks(
         score += 55;
         continue;
       }
-      if (urlLower.includes(token)) {
+      if (urlLower.length > 0 && urlLower.includes(token)) {
         score += 45;
         continue;
       }

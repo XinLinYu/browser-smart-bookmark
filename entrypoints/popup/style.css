@@ -1,0 +1,9 @@
+@import "tailwindcss";
+@import "../../src/styles/theme.css";
+
+body {
+  width: 348px;
+  min-height: 360px;
+  margin: 0;
+  background-color: var(--bsb-bg);
+}

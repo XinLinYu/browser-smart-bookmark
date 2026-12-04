@@ -1,0 +1,1084 @@
+import {
+  BookmarkCheck,
+  BookmarkPlus,
+  Copy,
+  ExternalLink,
+  Folder as FolderIcon,
+  LayoutGrid,
+  Pencil,
+  RotateCcw,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { getTotalVisits } from '../domain/stats';
+import type {
+  Bookmark,
+  CanonicalUrl,
+  RootSlot,
+  TopBarFolderChildrenResponse,
+  TopBarInitialView,
+  TopBarSearchEntry,
+  TopBarStripItem,
+  UrlStats,
+} from '../domain/types';
+import { getDict } from '../i18n';
+import { sendBackgroundRequest } from '../infra/messaging';
+import { BookmarkIcon } from './BookmarkIcon';
+import { FolderPanel, type FolderTargetMeta } from './FolderPanel';
+import { usePresence, useRetainedValue } from './motion/Presence';
+import { attachSmoothHorizontalWheel } from './smooth-wheel';
+
+const PANEL_GRACE_PADDING_PX = 6;
+const EXIT_ANIMATION_MS = 140;
+const SEARCH_DEBOUNCE_MS = 50;
+
+interface TopBarAppProps {
+  readonly initialView: TopBarInitialView;
+  readonly autoFocusSearch: boolean;
+  readonly onRequestClose: () => void;
+  readonly onRegisterClose?: (closeFn: (() => void) | null) => void;
+}
+
+interface ContextMenuState {
+  readonly bookmark: Bookmark;
+  readonly x: number;
+  readonly y: number;
+}
+
+interface EditModalState {
+  readonly bookmark: Bookmark;
+  readonly title: string;
+  readonly url: string;
+}
+
+function resolveTheme(mode: TopBarInitialView['preferences']['theme']): 'light' | 'dark' {
+  if (mode === 'light' || mode === 'dark') {
+    return mode;
+  }
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+export function TopBarApp({
+  initialView,
+  autoFocusSearch,
+  onRequestClose,
+  onRegisterClose,
+}: TopBarAppProps) {
+  const [view, setView] = useState<TopBarInitialView>(initialView);
+  const [statsMap, setStatsMap] = useState<Record<CanonicalUrl, UrlStats>>({});
+  const [faviconsMap, setFaviconsMap] = useState<Record<string, string>>(initialView.favicons);
+  const [searchExpanded, setSearchExpanded] = useState(
+    autoFocusSearch || initialView.preferences.searchBarMode === 'input',
+  );
+  const [searchFocused, setSearchFocused] = useState(autoFocusSearch);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchMatches, setSearchMatches] = useState<readonly TopBarSearchEntry[]>([]);
+  const [folderRevision, setFolderRevision] = useState(0);
+  const [activeFolder, setActiveFolder] = useState<{
+    folder: FolderTargetMeta;
+    rect: { top: number; left: number; right: number; bottom: number };
+  } | null>(null);
+  const [activeKeyboardDepth, setActiveKeyboardDepth] = useState(-1);
+  const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [editModal, setEditModal] = useState<EditModalState | null>(null);
+  const [justBookmarked, setJustBookmarked] = useState(false);
+  const [isClosing, setIsClosing] = useState(false);
+  const [topBarBottom, setTopBarBottom] = useState(53);
+
+  const folderPresence = usePresence(Boolean(activeFolder && searchQuery.trim().length === 0), 130);
+  const retainedFolder = useRetainedValue(activeFolder, folderPresence.mounted);
+  const searchPresence = usePresence(searchQuery.trim().length > 0, 140);
+  const ctxPresence = usePresence(contextMenu !== null, 130);
+  const retainedCtx = useRetainedValue(contextMenu, ctxPresence.mounted);
+  const editPresence = usePresence(editModal !== null, 150);
+  const retainedEdit = useRetainedValue(editModal, editPresence.mounted);
+
+  const rootContainerRef = useRef<HTMLDivElement | null>(null);
+  const topBarRef = useRef<HTMLDivElement | null>(null);
+  const searchSlotRef = useRef<HTMLDivElement | null>(null);
+  const stripScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchPanelRef = useRef<HTMLDivElement | null>(null);
+  const searchScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const dismissSourceRef = useRef<'hover' | 'explicit' | null>(null);
+  const folderCacheRef = useRef<Map<string, TopBarFolderChildrenResponse>>(new Map());
+  const folderInflightRef = useRef<Map<string, Promise<TopBarFolderChildrenResponse>>>(new Map());
+  const searchSeqRef = useRef(0);
+
+  const prefs = view.preferences;
+  const dict = getDict(prefs.locale);
+  const resolvedTheme = resolveTheme(prefs.theme);
+
+  const getCachedFolderChildren = useCallback((folderIds: readonly string[]) => {
+    return folderCacheRef.current.get(folderIds.join(','));
+  }, []);
+
+  const loadFolderChildren = useCallback(
+    async (folderIds: readonly string[], rootSlot: RootSlot): Promise<TopBarFolderChildrenResponse> => {
+      const key = folderIds.join(',');
+      const cached = folderCacheRef.current.get(key);
+      if (cached) {
+        return cached;
+      }
+      const pending = folderInflightRef.current.get(key);
+      if (pending) {
+        return pending;
+      }
+      const req = sendBackgroundRequest({
+        type: 'GET_TOPBAR_FOLDER_CHILDREN',
+        folderIds,
+        rootSlot,
+      })
+        .then((res) => {
+          folderCacheRef.current.set(key, res);
+          if (Object.keys(res.stats).length > 0) {
+            setStatsMap((prev) => ({ ...prev, ...res.stats }));
+          }
+          if (Object.keys(res.favicons).length > 0) {
+            setFaviconsMap((prev) => ({ ...prev, ...res.favicons }));
+          }
+          return res;
+        })
+        .finally(() => {
+          folderInflightRef.current.delete(key);
+        });
+      folderInflightRef.current.set(key, req);
+      return req;
+    },
+    [],
+  );
+
+  const refreshView = useCallback(async () => {
+    folderCacheRef.current.clear();
+    folderInflightRef.current.clear();
+    const fresh = await sendBackgroundRequest({
+      type: 'GET_TOPBAR_INITIAL_VIEW',
+      pageUrl: window.location.href,
+    });
+    setView(fresh);
+    if (Object.keys(fresh.favicons).length > 0) {
+      setFaviconsMap((prev) => ({ ...prev, ...fresh.favicons }));
+    }
+    setFolderRevision((n) => n + 1);
+  }, []);
+
+  useLayoutEffect(() => {
+    const bar = topBarRef.current;
+    if (!bar) {
+      return;
+    }
+    const syncHeight = () => {
+      const bottom = Math.round(bar.getBoundingClientRect().bottom);
+      if (bottom > 0) {
+        setTopBarBottom(bottom);
+      }
+    };
+    syncHeight();
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(bar);
+    window.addEventListener('resize', syncHeight);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener('resize', syncHeight);
+    };
+  }, [prefs.topBarRowMode, searchExpanded]);
+
+  useEffect(() => {
+    if (autoFocusSearch) {
+      setSearchExpanded(true);
+      setSearchFocused(true);
+      requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }));
+    }
+  }, [autoFocusSearch]);
+
+  // On-demand Background RPC search (PERF-03 + PERF-04: no full tree or pinyin-pro in content script).
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (trimmed.length === 0) {
+      setSearchMatches([]);
+      return;
+    }
+    const seq = searchSeqRef.current + 1;
+    searchSeqRef.current = seq;
+
+    const timer = window.setTimeout(() => {
+      sendBackgroundRequest({
+        type: 'SEARCH_TOPBAR_BOOKMARKS',
+        query: trimmed,
+        limit: 120,
+      })
+        .then((res) => {
+          if (searchSeqRef.current !== seq) {
+            return;
+          }
+          setSearchMatches(res.matches);
+          if (Object.keys(res.stats).length > 0) {
+            setStatsMap((prev) => ({ ...prev, ...res.stats }));
+          }
+          if (Object.keys(res.favicons).length > 0) {
+            setFaviconsMap((prev) => ({ ...prev, ...res.favicons }));
+          }
+        })
+        .catch(() => undefined);
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => window.clearTimeout(timer);
+  }, [folderRevision, searchQuery]);
+
+  const isDismissLocked = Boolean(
+    contextMenu || editModal || searchFocused || searchQuery.trim().length > 0,
+  );
+
+  const cancelHoverDismiss = useCallback(() => {
+    if (dismissSourceRef.current !== 'hover' || closeTimerRef.current === null) {
+      return;
+    }
+    window.clearTimeout(closeTimerRef.current);
+    closeTimerRef.current = null;
+    dismissSourceRef.current = null;
+    setIsClosing(false);
+  }, []);
+
+  const requestAnimatedClose = useCallback(
+    (source: 'hover' | 'explicit' = 'explicit') => {
+      if (closeTimerRef.current !== null) {
+        if (source === 'explicit') {
+          dismissSourceRef.current = 'explicit';
+        }
+        return;
+      }
+      const reduced =
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      if (reduced) {
+        onRequestClose();
+        return;
+      }
+      dismissSourceRef.current = source;
+      setIsClosing(true);
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = null;
+        dismissSourceRef.current = null;
+        onRequestClose();
+      }, EXIT_ANIMATION_MS);
+    },
+    [onRequestClose],
+  );
+
+  useEffect(() => {
+    onRegisterClose?.(() => requestAnimatedClose('explicit'));
+    return () => onRegisterClose?.(null);
+  }, [onRegisterClose, requestAnimatedClose]);
+
+  useEffect(
+    () => () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current);
+        closeTimerRef.current = null;
+      }
+    },
+    [],
+  );
+
+  // Zero-delay exit on leaving TopBar/open panels + immediate click-outside dismissal.
+  useEffect(() => {
+    const isInsideSafeRegion = (clientX: number, clientY: number): boolean => {
+      const bar = topBarRef.current;
+      if (bar && clientY <= bar.getBoundingClientRect().bottom) {
+        return true;
+      }
+      const root = rootContainerRef.current;
+      if (!root) {
+        return false;
+      }
+      const panels = root.querySelectorAll<HTMLElement>(
+        '[data-bsb-panel="true"]:not([data-bsb-state="exiting"])',
+      );
+      for (const panel of panels) {
+        const r = panel.getBoundingClientRect();
+        if (
+          clientX >= r.left - PANEL_GRACE_PADDING_PX &&
+          clientX <= r.right + PANEL_GRACE_PADDING_PX &&
+          clientY >= r.top - PANEL_GRACE_PADDING_PX &&
+          clientY <= r.bottom + PANEL_GRACE_PADDING_PX
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const onWindowMouseMove = (e: MouseEvent) => {
+      if (isDismissLocked) {
+        cancelHoverDismiss();
+        return;
+      }
+      if (isInsideSafeRegion(e.clientX, e.clientY)) {
+        cancelHoverDismiss();
+        return;
+      }
+      requestAnimatedClose('hover');
+    };
+
+    const onDocumentMouseLeave = () => {
+      if (isDismissLocked) {
+        return;
+      }
+      requestAnimatedClose('hover');
+    };
+
+    const onOutsidePointerDown = (e: PointerEvent) => {
+      const root = rootContainerRef.current;
+      if (!root) {
+        return;
+      }
+      if (e.composedPath().includes(root)) {
+        return;
+      }
+      requestAnimatedClose('explicit');
+    };
+
+    window.addEventListener('mousemove', onWindowMouseMove, { passive: true });
+    document.addEventListener('mouseleave', onDocumentMouseLeave);
+    window.addEventListener('pointerdown', onOutsidePointerDown, true);
+    return () => {
+      window.removeEventListener('mousemove', onWindowMouseMove);
+      document.removeEventListener('mouseleave', onDocumentMouseLeave);
+      window.removeEventListener('pointerdown', onOutsidePointerDown, true);
+    };
+  }, [cancelHoverDismiss, isDismissLocked, requestAnimatedClose]);
+
+  // Non-passive wheel capture across the entire TopBar + smooth horizontal strip scroll.
+  useEffect(() => {
+    const barEl = topBarRef.current;
+    if (!barEl) {
+      return;
+    }
+    return attachSmoothHorizontalWheel(barEl, {
+      getScrollElement: () => stripScrollRef.current,
+      canScrollHorizontally: () => prefs.topBarRowMode === 'single',
+    });
+  }, [prefs.topBarRowMode]);
+
+  // Non-passive wheel trap for the search results panel so boundaries never scroll the host page.
+  const hasSearchQuery = searchQuery.trim().length > 0;
+  useEffect(() => {
+    const panelEl = searchPanelRef.current;
+    if (!hasSearchQuery || !panelEl) {
+      return;
+    }
+    const onSearchWheel = (e: WheelEvent) => {
+      e.stopPropagation();
+      const scroller = searchScrollRef.current;
+      if (!scroller || !scroller.contains(e.target as Node | null)) {
+        e.preventDefault();
+        return;
+      }
+      const maxScrollTop = scroller.scrollHeight - scroller.clientHeight;
+      if (maxScrollTop <= 0) {
+        e.preventDefault();
+        return;
+      }
+      const atTop = scroller.scrollTop <= 0 && e.deltaY < 0;
+      const atBottom = scroller.scrollTop >= maxScrollTop - 1 && e.deltaY > 0;
+      if (atTop || atBottom) {
+        e.preventDefault();
+      }
+    };
+    panelEl.addEventListener('wheel', onSearchWheel, { passive: false });
+    return () => panelEl.removeEventListener('wheel', onSearchWheel);
+  }, [hasSearchQuery]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') {
+        return;
+      }
+      if (editModal) {
+        e.preventDefault();
+        setEditModal(null);
+        return;
+      }
+      if (contextMenu) {
+        e.preventDefault();
+        setContextMenu(null);
+        return;
+      }
+      if (searchQuery.length > 0) {
+        e.preventDefault();
+        setSearchQuery('');
+        return;
+      }
+      if (prefs.searchBarMode === 'icon' && searchExpanded) {
+        e.preventDefault();
+        setSearchExpanded(false);
+        setSearchFocused(false);
+        searchInputRef.current?.blur();
+        return;
+      }
+      if (activeFolder && activeKeyboardDepth >= 0) {
+        return;
+      }
+      if (activeFolder) {
+        e.preventDefault();
+        setActiveFolder(null);
+        return;
+      }
+      e.preventDefault();
+      requestAnimatedClose('explicit');
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, [
+    activeFolder,
+    activeKeyboardDepth,
+    contextMenu,
+    editModal,
+    prefs.searchBarMode,
+    requestAnimatedClose,
+    searchExpanded,
+    searchQuery,
+  ]);
+
+  const handleOpenBookmark = useCallback(
+    async (bookmark: Bookmark, disposition: 'new-tab' | 'background-tab' | 'current-tab') => {
+      const { stats } = await sendBackgroundRequest({
+        type: 'OPEN_BOOKMARK',
+        url: bookmark.url,
+        disposition,
+      });
+      setStatsMap((prev) => ({
+        ...prev,
+        [stats.canonicalUrl]: stats,
+      }));
+      if (disposition !== 'background-tab') {
+        requestAnimatedClose('explicit');
+      }
+    },
+    [requestAnimatedClose],
+  );
+
+  const handleBookmarkCurrentPage = async () => {
+    await sendBackgroundRequest({
+      type: 'BOOKMARK_CURRENT_PAGE',
+      title: document.title || window.location.href,
+      url: window.location.href,
+    });
+    setJustBookmarked(true);
+    await refreshView();
+    window.setTimeout(() => setJustBookmarked(false), 1800);
+  };
+
+  const blurEmptySearch = () => {
+    if (searchQuery.trim().length > 0 || !searchFocused) {
+      return;
+    }
+    setSearchFocused(false);
+    searchInputRef.current?.blur();
+  };
+
+  const openTopFolder = (folder: FolderTargetMeta, el: HTMLElement) => {
+    cancelHoverDismiss();
+    blurEmptySearch();
+    setContextMenu(null);
+    const rect = el.getBoundingClientRect();
+    setActiveFolder({
+      folder,
+      rect: { top: rect.top, left: rect.left, right: rect.right, bottom: rect.bottom },
+    });
+    setActiveKeyboardDepth(0);
+  };
+
+  const handleTopBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!activeFolder) {
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('[data-bsb-folder-trigger="true"]')) {
+      return;
+    }
+    const trigger = activeFolder.rect;
+    if (e.clientY >= trigger.bottom) {
+      const panelEl = rootContainerRef.current?.querySelector<HTMLElement>(
+        '[data-bsb-panel="true"][data-bsb-depth="0"]:not([data-bsb-state="exiting"])',
+      );
+      const panelRect = panelEl?.getBoundingClientRect();
+      const minX = panelRect ? Math.min(trigger.left, panelRect.left) : trigger.left;
+      const maxX = panelRect ? Math.max(trigger.right, panelRect.right) : trigger.right;
+      if (e.clientX >= minX && e.clientX <= maxX) {
+        return;
+      }
+    }
+    if (e.clientY < trigger.top && e.clientX >= trigger.left && e.clientX <= trigger.right) {
+      return;
+    }
+    setActiveFolder(null);
+  };
+
+  const handleTopBarMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (prefs.searchBarMode !== 'icon' || !searchExpanded || searchQuery.trim().length > 0) {
+      return;
+    }
+    const target = e.target as HTMLElement | null;
+    if (!target || searchSlotRef.current?.contains(target)) {
+      return;
+    }
+    if (stripScrollRef.current?.contains(target) && target !== stripScrollRef.current) {
+      return;
+    }
+    setSearchExpanded(false);
+    setSearchFocused(false);
+    searchInputRef.current?.blur();
+  };
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editModal) {
+      return;
+    }
+    await sendBackgroundRequest({
+      type: 'UPDATE_BOOKMARK',
+      id: editModal.bookmark.id,
+      title: editModal.title,
+      url: editModal.url,
+    });
+    setEditModal(null);
+    await refreshView();
+  };
+
+  const showSearchInput = prefs.searchBarMode === 'input' || searchExpanded;
+
+  return (
+    <div
+      ref={rootContainerRef}
+      data-bsb-theme={resolvedTheme}
+      data-bsb-closing={isClosing ? 'true' : undefined}
+      className="bsb-root fixed inset-0 pointer-events-none"
+      style={{ zIndex: 2147483638 }}
+      onClick={() => setContextMenu(null)}
+    >
+      {/* Main TopBar Strip (~53px visible height for comfortable horizontal sweep) */}
+      <div
+        ref={topBarRef}
+        onMouseEnter={cancelHoverDismiss}
+        onMouseMove={handleTopBarMouseMove}
+        onMouseDown={handleTopBarMouseDown}
+        style={{
+          backgroundColor: 'var(--bsb-surface)',
+          borderColor: 'var(--bsb-border)',
+          boxShadow: 'var(--bsb-shadow)',
+          backdropFilter: 'blur(18px)',
+        }}
+        className="bsb-animate-topbar pointer-events-auto fixed top-0 left-0 right-0 border-b px-3.5 py-2.5 flex items-start gap-2 select-none"
+      >
+        {/* Left Search Slot */}
+        <div
+          ref={searchSlotRef}
+          onMouseEnter={() => setActiveFolder(null)}
+          className="shrink-0 flex items-center"
+        >
+          <div data-expanded={showSearchInput ? 'true' : 'false'} className="bsb-search-shell">
+            <button
+              type="button"
+              aria-label={dict.searchPlaceholder}
+              aria-expanded={showSearchInput}
+              onClick={() => {
+                setActiveFolder(null);
+                if (!showSearchInput) {
+                  setSearchExpanded(true);
+                  setSearchFocused(true);
+                }
+                requestAnimationFrame(() => searchInputRef.current?.focus({ preventScroll: true }));
+              }}
+              className={`w-[30px] h-[30px] shrink-0 inline-flex items-center justify-center cursor-pointer ${
+                showSearchInput ? 'text-[var(--bsb-muted)]' : 'text-current'
+              }`}
+            >
+              <Search size={15} />
+            </button>
+            <div aria-hidden={!showSearchInput} className="bsb-search-field">
+              <input
+                ref={searchInputRef}
+                type="text"
+                tabIndex={showSearchInput ? 0 : -1}
+                value={searchQuery}
+                onFocus={() => {
+                  setSearchFocused(true);
+                  cancelHoverDismiss();
+                }}
+                onBlur={() => setSearchFocused(false)}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  if (e.target.value.trim().length > 0) {
+                    setActiveFolder(null);
+                  }
+                }}
+                placeholder={dict.searchPlaceholder}
+                className="w-full min-w-0 bg-transparent text-[12.5px] text-[var(--bsb-fg)] placeholder:text-[var(--bsb-muted)] outline-none"
+              />
+              {searchQuery.length > 0 || prefs.searchBarMode === 'icon' ? (
+                <button
+                  type="button"
+                  tabIndex={showSearchInput ? 0 : -1}
+                  aria-label={dict.clearSearch}
+                  onClick={() => {
+                    setSearchQuery('');
+                    if (prefs.searchBarMode === 'icon') {
+                      setSearchExpanded(false);
+                      setSearchFocused(false);
+                      searchInputRef.current?.blur();
+                    }
+                  }}
+                  className="shrink-0 text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] cursor-pointer"
+                >
+                  <X size={13} />
+                </button>
+              ) : null}
+            </div>
+          </div>
+        </div>
+
+        <div style={{ backgroundColor: 'var(--bsb-border)' }} className="w-px h-5 shrink-0 mt-1.5" />
+
+        {/* Toolbar Native-Order Strip */}
+        <div
+          ref={stripScrollRef}
+          className={`bsb-scroll flex-1 min-w-0 flex items-center gap-1 ${
+            prefs.topBarRowMode === 'wrap' ? 'flex-wrap' : 'flex-nowrap overflow-x-auto overflow-y-hidden'
+          }`}
+        >
+          {view.toolbarItems.map((node: TopBarStripItem) => {
+            if (node.kind === 'folder') {
+              const isOpen = activeFolder?.folder.id === node.id;
+              const targetMeta: FolderTargetMeta = {
+                id: node.id,
+                folderIds: [node.id],
+                rootSlot: node.rootSlot,
+                title: node.title,
+              };
+              return (
+                <button
+                  key={node.id}
+                  type="button"
+                  data-bsb-folder-trigger="true"
+                  data-open={isOpen ? 'true' : undefined}
+                  onMouseEnter={(e) => openTopFolder(targetMeta, e.currentTarget)}
+                  onClick={(e) => openTopFolder(targetMeta, e.currentTarget)}
+                  className="bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] font-medium cursor-pointer"
+                >
+                  <FolderIcon size={14} className="shrink-0 text-[var(--bsb-accent)]" />
+                  <span className="max-w-[152px] truncate">{node.title}</span>
+                </button>
+              );
+            }
+
+            return (
+              <button
+                key={node.id}
+                type="button"
+                title={`${node.title}\n${node.url}`}
+                onMouseEnter={() => {
+                  setActiveFolder(null);
+                  blurEmptySearch();
+                }}
+                onClick={(e) => {
+                  e.preventDefault();
+                  handleOpenBookmark(node, e.ctrlKey || e.metaKey ? 'background-tab' : 'new-tab');
+                }}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    handleOpenBookmark(node, 'background-tab');
+                  }
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setContextMenu({ bookmark: node, x: e.clientX, y: e.clientY });
+                }}
+                className="bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] cursor-pointer"
+              >
+                <BookmarkIcon
+                  url={node.url}
+                  title={node.title}
+                  cachedFavicons={faviconsMap}
+                  isFirefox={view.isFirefox}
+                  size={15}
+                />
+                <span className="max-w-[144px] truncate">{node.title}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Trailing Non-Empty RootSlots + Actions */}
+        <div className="shrink-0 flex items-center gap-1">
+          {view.trailingRoots.length > 0 ? (
+            <>
+              <div style={{ backgroundColor: 'var(--bsb-border)' }} className="w-px h-5 mx-0.5" />
+              {view.trailingRoots.map((root) => {
+                const targetId = `slot:${root.slot}`;
+                const isOpen = activeFolder?.folder.id === targetId;
+                const targetMeta: FolderTargetMeta = {
+                  id: targetId,
+                  folderIds: root.folderIds,
+                  rootSlot: root.slot,
+                  title: root.title,
+                };
+                return (
+                  <button
+                    key={root.slot}
+                    type="button"
+                    data-bsb-folder-trigger="true"
+                    data-open={isOpen ? 'true' : undefined}
+                    onMouseEnter={(e) => openTopFolder(targetMeta, e.currentTarget)}
+                    onClick={(e) => openTopFolder(targetMeta, e.currentTarget)}
+                    className="bsb-topbar-root h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12px] font-medium cursor-pointer"
+                  >
+                    <FolderIcon size={13} />
+                    <span>{root.title}</span>
+                  </button>
+                );
+              })}
+            </>
+          ) : null}
+
+          <div style={{ backgroundColor: 'var(--bsb-border)' }} className="w-px h-5 mx-0.5" />
+
+          <button
+            type="button"
+            onMouseEnter={() => setActiveFolder(null)}
+            onClick={handleBookmarkCurrentPage}
+            title={dict.bookmarkCurrentPage}
+            data-saved={view.currentPageSaved || justBookmarked ? 'true' : undefined}
+            className="bsb-topbar-action h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-[12px] font-medium cursor-pointer"
+          >
+            {view.currentPageSaved || justBookmarked ? <BookmarkCheck size={14} /> : <BookmarkPlus size={14} />}
+            <span className="hidden sm:inline">
+              {justBookmarked || view.currentPageSaved ? dict.bookmarked : dict.bookmarkCurrentPage}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onMouseEnter={() => setActiveFolder(null)}
+            onClick={() => {
+              sendBackgroundRequest({ type: 'OPEN_WORKBENCH', hash: 'library' }).catch(() => undefined);
+              requestAnimatedClose('explicit');
+            }}
+            title={dict.openWorkbench}
+            className="bsb-topbar-action h-8 w-8 inline-flex items-center justify-center rounded-lg cursor-pointer"
+          >
+            <LayoutGrid size={15} />
+          </button>
+        </div>
+      </div>
+
+      {/* Multi-column Folder Panel + Recursive Click-to-Toggle SubfolderFlyouts */}
+      {folderPresence.mounted && retainedFolder ? (
+        <div className="pointer-events-auto" onMouseEnter={cancelHoverDismiss}>
+          <FolderPanel
+            key={`${retainedFolder.folder.id}:${folderRevision}`}
+            folder={retainedFolder.folder}
+            depth={0}
+            anchorRect={retainedFolder.rect}
+            topBarBottom={topBarBottom}
+            sortMode={prefs.sortMode}
+            liveStats={statsMap}
+            favicons={faviconsMap}
+            isFirefox={view.isFirefox}
+            locale={prefs.locale}
+            activeKeyboardDepth={activeKeyboardDepth}
+            loadFolderChildren={loadFolderChildren}
+            getCachedFolderChildren={getCachedFolderChildren}
+            onFocusDepthChange={setActiveKeyboardDepth}
+            onOpenBookmark={handleOpenBookmark}
+            onContextMenuBookmark={(bookmark, x, y) => setContextMenu({ bookmark, x, y })}
+            onCloseSelf={() => {
+              setActiveFolder(null);
+              setActiveKeyboardDepth(-1);
+            }}
+            onPanelMouseEnter={cancelHoverDismiss}
+            motionState={folderPresence.state}
+          />
+        </div>
+      ) : null}
+
+      {/* Live Multi-column Search Results Panel */}
+      {searchPresence.mounted ? (
+        <div
+          ref={searchPanelRef}
+          data-bsb-panel="true"
+          data-bsb-motion="dropdown"
+          data-bsb-state={searchPresence.state}
+          onMouseEnter={cancelHoverDismiss}
+          style={{
+            top: topBarBottom,
+            left: 12,
+            right: 12,
+            maxHeight: Math.max(240, window.innerHeight - topBarBottom - 20),
+            backgroundColor: 'var(--bsb-surface)',
+            borderColor: 'var(--bsb-border)',
+            boxShadow: 'var(--bsb-shadow)',
+            backdropFilter: 'blur(18px)',
+            zIndex: 2147483641,
+          }}
+          className="bsb-motion pointer-events-auto fixed rounded-b-xl border border-t-0 flex flex-col overflow-hidden"
+        >
+          <div
+            style={{
+              backgroundColor: 'var(--bsb-surface-subtle)',
+              borderColor: 'var(--bsb-border)',
+            }}
+            className="flex items-center justify-between px-3 py-2 border-b text-[11.5px] text-[var(--bsb-muted)]"
+          >
+            <span className="tabular-nums">{dict.itemsCount(searchMatches.length)}</span>
+            <button
+              type="button"
+              onClick={() => setSearchQuery('')}
+              className="bsb-btn hover:text-[var(--bsb-fg)] cursor-pointer"
+            >
+              {dict.clearSearch}
+            </button>
+          </div>
+          {searchMatches.length === 0 ? (
+            <div className="py-10 text-center text-xs text-[var(--bsb-muted)]">{dict.noSearchResults}</div>
+          ) : (
+            <div
+              ref={searchScrollRef}
+              className="bsb-scroll overflow-y-auto p-2.5 grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-1.5"
+            >
+              {searchMatches.map((entry) => {
+                const visits = getTotalVisits(statsMap[entry.bookmark.canonicalUrl]);
+                return (
+                  <button
+                    key={entry.bookmark.id}
+                    type="button"
+                    onClick={(e) => {
+                      e.preventDefault();
+                      handleOpenBookmark(entry.bookmark, e.ctrlKey || e.metaKey ? 'background-tab' : 'new-tab');
+                    }}
+                    onAuxClick={(e) => {
+                      if (e.button === 1) {
+                        e.preventDefault();
+                        handleOpenBookmark(entry.bookmark, 'background-tab');
+                      }
+                    }}
+                    onContextMenu={(e) => {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setContextMenu({ bookmark: entry.bookmark, x: e.clientX, y: e.clientY });
+                    }}
+                    className="bsb-panel-item flex items-center gap-2 px-2.5 py-2 rounded-lg border text-left cursor-pointer"
+                  >
+                    <BookmarkIcon
+                      url={entry.bookmark.url}
+                      title={entry.bookmark.title}
+                      cachedFavicons={faviconsMap}
+                      isFirefox={view.isFirefox}
+                      size={16}
+                    />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[12.5px] font-medium text-[var(--bsb-fg)]">
+                        {entry.bookmark.title}
+                      </span>
+                      <span className="mt-0.5 flex items-center gap-2 text-[10.5px] text-[var(--bsb-muted)]">
+                        <span className="truncate">{entry.folderLabel}</span>
+                        {visits > 0 ? (
+                          <span className="shrink-0 text-[var(--bsb-accent)] tabular-nums">
+                            {dict.visitsCount(visits)}
+                          </span>
+                        ) : null}
+                      </span>
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : null}
+
+      {/* Lightweight Context Menu */}
+      {ctxPresence.mounted && retainedCtx ? (
+        <div
+          data-bsb-motion="popover"
+          data-bsb-state={ctxPresence.state}
+          onMouseEnter={cancelHoverDismiss}
+          onClick={(e) => e.stopPropagation()}
+          style={{
+            position: 'fixed',
+            top: Math.min(retainedCtx.y, window.innerHeight - 230),
+            left: Math.min(retainedCtx.x, window.innerWidth - 210),
+            zIndex: 2147483647,
+            backgroundColor: 'var(--bsb-surface-solid)',
+            borderColor: 'var(--bsb-border-strong)',
+            boxShadow: 'var(--bsb-shadow)',
+          }}
+          className="bsb-motion pointer-events-auto w-[200px] rounded-xl border p-1.5 text-[12px] text-[var(--bsb-fg)] space-y-0.5"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              handleOpenBookmark(retainedCtx.bookmark, 'current-tab');
+              setContextMenu(null);
+            }}
+            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+          >
+            <ExternalLink size={13} className="text-[var(--bsb-muted)]" />
+            <span>{dict.ctxOpenCurrent}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              handleOpenBookmark(retainedCtx.bookmark, 'background-tab');
+              setContextMenu(null);
+            }}
+            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+          >
+            <ExternalLink size={13} className="text-[var(--bsb-muted)]" />
+            <span>{dict.ctxOpenBackground}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              navigator.clipboard.writeText(retainedCtx.bookmark.url).catch(() => undefined);
+              setContextMenu(null);
+            }}
+            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+          >
+            <Copy size={13} className="text-[var(--bsb-muted)]" />
+            <span>{dict.ctxCopyUrl}</span>
+          </button>
+          <div style={{ backgroundColor: 'var(--bsb-border)' }} className="h-px my-1" />
+          <button
+            type="button"
+            onClick={() => {
+              setEditModal({
+                bookmark: retainedCtx.bookmark,
+                title: retainedCtx.bookmark.title,
+                url: retainedCtx.bookmark.url,
+              });
+              setContextMenu(null);
+            }}
+            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+          >
+            <Pencil size={13} className="text-[var(--bsb-muted)]" />
+            <span>{dict.ctxEdit}</span>
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              await sendBackgroundRequest({
+                type: 'RESET_URL_STATS',
+                canonicalUrl: retainedCtx.bookmark.canonicalUrl,
+              });
+              setStatsMap((prev) => {
+                const next = { ...prev };
+                delete next[retainedCtx.bookmark.canonicalUrl];
+                return next;
+              });
+              setContextMenu(null);
+              await refreshView();
+            }}
+            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+          >
+            <RotateCcw size={13} className="text-[var(--bsb-muted)]" />
+            <span>{dict.ctxResetStats}</span>
+          </button>
+          <button
+            type="button"
+            onClick={async () => {
+              await sendBackgroundRequest({ type: 'DELETE_BOOKMARK', id: retainedCtx.bookmark.id });
+              setContextMenu(null);
+              await refreshView();
+            }}
+            style={{ color: 'var(--bsb-danger)' }}
+            className="bsb-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bsb-danger-soft)] cursor-pointer text-left"
+          >
+            <Trash2 size={13} />
+            <span>{dict.ctxDelete}</span>
+          </button>
+        </div>
+      ) : null}
+
+      {/* Inline Edit Dialog */}
+      {editPresence.mounted && retainedEdit ? (
+        <div
+          data-bsb-motion="backdrop"
+          data-bsb-state={editPresence.state}
+          onMouseEnter={cancelHoverDismiss}
+          className="bsb-motion pointer-events-auto fixed inset-0 flex items-center justify-center bg-black/35 backdrop-blur-xs"
+          style={{ zIndex: 2147483647 }}
+          onClick={() => setEditModal(null)}
+        >
+          <form
+            data-bsb-motion="modal"
+            data-bsb-state={editPresence.state}
+            onSubmit={handleSaveEdit}
+            onClick={(e) => e.stopPropagation()}
+            style={{
+              backgroundColor: 'var(--bsb-surface-solid)',
+              borderColor: 'var(--bsb-border-strong)',
+              boxShadow: 'var(--bsb-shadow)',
+            }}
+            className="bsb-motion w-[380px] rounded-2xl border p-4 space-y-3 text-[12.5px]"
+          >
+            <div className="font-semibold text-[14px]">{dict.editBookmarkTitle}</div>
+            <label className="block space-y-1">
+              <span className="text-[11.5px] text-[var(--bsb-muted)]">{dict.fieldTitle}</span>
+              <input
+                type="text"
+                required
+                value={retainedEdit.title}
+                onChange={(e) => setEditModal({ ...retainedEdit, title: e.target.value })}
+                style={{
+                  backgroundColor: 'var(--bsb-surface-subtle)',
+                  borderColor: 'var(--bsb-border-strong)',
+                }}
+                className="bsb-input w-full h-9 px-3 rounded-lg border text-[var(--bsb-fg)] outline-none"
+              />
+            </label>
+            <label className="block space-y-1">
+              <span className="text-[11.5px] text-[var(--bsb-muted)]">{dict.fieldUrl}</span>
+              <input
+                type="url"
+                required
+                value={retainedEdit.url}
+                onChange={(e) => setEditModal({ ...retainedEdit, url: e.target.value })}
+                style={{
+                  backgroundColor: 'var(--bsb-surface-subtle)',
+                  borderColor: 'var(--bsb-border-strong)',
+                }}
+                className="bsb-input w-full h-9 px-3 rounded-lg border text-[var(--bsb-fg)] font-mono text-[11.5px] outline-none"
+              />
+            </label>
+            <div className="flex justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setEditModal(null)}
+                style={{ borderColor: 'var(--bsb-border-strong)' }}
+                className="bsb-btn px-3 py-1.5 rounded-lg border text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] cursor-pointer"
+              >
+                {dict.cancel}
+              </button>
+              <button
+                type="submit"
+                style={{
+                  backgroundColor: 'var(--bsb-accent)',
+                  color: 'var(--bsb-accent-fg)',
+                }}
+                className="bsb-btn px-3.5 py-1.5 rounded-lg font-medium cursor-pointer"
+              >
+                {dict.save}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+    </div>
+  );
+}

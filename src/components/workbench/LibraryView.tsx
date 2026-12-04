@@ -30,6 +30,7 @@ import {
 import { getDict, getRootDisplayLabel, getSortLabel } from '../../i18n';
 import {
   deleteBookmarksWithSnapshot,
+  deleteFolderWithSnapshot,
   findFolderById,
   mergeBookmarksIntoNewFolder,
   moveBookmarkNodeIntoFolder,
@@ -180,7 +181,7 @@ export function LibraryView({
       lastFocusedRenameKeyRef.current = null;
       return;
     }
-    const renameKey = `${inlineRename.kind}:${inlineRename.id}`;
+    const renameKey = `${inlineRename.kind}:${inlineRename.source ?? ''}:${inlineRename.id}`;
     if (lastFocusedRenameKeyRef.current === renameKey) {
       return;
     }
@@ -193,7 +194,7 @@ export function LibraryView({
       }
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [inlineRename?.id, inlineRename?.kind, roots]);
+  }, [inlineRename?.id, inlineRename?.kind, inlineRename?.source, roots]);
 
   const flatEntries = useMemo(() => flattenRootTrees(roots), [roots]);
   const displayedFolder = useMemo(
@@ -250,6 +251,39 @@ export function LibraryView({
       setExitingIds((prev) => {
         const next = new Set(prev);
         next.delete(id);
+        return next;
+      });
+    }
+  };
+
+  const handleDeleteFolder = async (folder: Folder) => {
+    const containsFolderId = (root: Folder, targetId: string): boolean => {
+      if (root.id === targetId) {
+        return true;
+      }
+      return root.children.some(
+        (child) => child.kind === 'folder' && containsFolderId(child, targetId),
+      );
+    };
+
+    setExitingIds((prev) => new Set(prev).add(folder.id));
+    await new Promise((resolve) => window.setTimeout(resolve, 180));
+    try {
+      const result = await deleteFolderWithSnapshot(folder.id);
+      if (containsFolderId(folder, selectedFolderId)) {
+        setSelectedFolderId(folder.parentId || defaultFolderId);
+      }
+      await onRefresh();
+      if (result?.snapshot) {
+        jobs.pushUndoToast({
+          message: dict.folderDeletedBanner(folder.title, result.removedBookmarkIds.length),
+          snapshot: result.snapshot,
+        });
+      }
+    } finally {
+      setExitingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(folder.id);
         return next;
       });
     }
@@ -462,6 +496,7 @@ export function LibraryView({
           setInlineRename({
             kind: 'folder',
             id: created.folderId,
+            source: 'grid',
             value: created.title,
           });
         }
@@ -512,12 +547,18 @@ export function LibraryView({
     const subFolders = folder.children.filter((n): n is Folder => n.kind === 'folder');
     const active = selectedFolderId === folder.id && query.trim().length === 0;
     const isDropTarget = treeDropFolderId === folder.id;
+    const isRenamingInTree =
+      depth > 0 &&
+      inlineRename?.kind === 'folder' &&
+      inlineRename.id === folder.id &&
+      inlineRename.source === 'tree';
     return (
       <div key={folder.id}>
-        <button
-          type="button"
+        <div
+          role="button"
+          tabIndex={0}
           data-active={active ? 'true' : undefined}
-          draggable={depth > 0}
+          draggable={depth > 0 && !isRenamingInTree}
           onDragStart={(e) => {
             if (depth === 0) {
               return;
@@ -547,20 +588,107 @@ export function LibraryView({
           }}
           onDragEnd={clearDragState}
           onClick={() => {
+            if (isRenamingInTree) {
+              return;
+            }
             setQuery('');
             setSelectedFolderId(folder.id);
           }}
+          onKeyDown={(e) => {
+            if (isRenamingInTree) {
+              return;
+            }
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setQuery('');
+              setSelectedFolderId(folder.id);
+            }
+          }}
           style={{ paddingLeft: `${10 + depth * 14}px` }}
-          className={`bsb-tree-item w-full flex items-center justify-between gap-2 pr-2.5 py-1.5 rounded-lg border border-transparent text-[12.5px] cursor-pointer ${
+          className={`bsb-tree-item group w-full flex items-center justify-between gap-1.5 pr-2 py-1.5 rounded-lg border border-transparent text-[12.5px] cursor-pointer ${
             isDropTarget ? 'bsb-drop-center' : ''
           }`}
         >
-          <span className="flex items-center gap-2 min-w-0">
+          <span className="flex items-center gap-2 min-w-0 flex-1">
             <FolderIcon size={14} className="shrink-0 text-[var(--bsb-accent)]" />
-            <span className="truncate font-medium">{displayTitle ?? folder.title}</span>
+            {isRenamingInTree && inlineRename ? (
+              <input
+                ref={renameInputRef}
+                type="text"
+                value={inlineRename.value}
+                onClick={(e) => e.stopPropagation()}
+                onMouseDown={(e) => e.stopPropagation()}
+                onChange={(e) => setInlineRename({ ...inlineRename, value: e.target.value })}
+                onBlur={() => {
+                  commitInlineRename().catch(() => undefined);
+                }}
+                onKeyDown={(e) => {
+                  e.stopPropagation();
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    commitInlineRename().catch(() => undefined);
+                    return;
+                  }
+                  if (e.key === 'Escape') {
+                    e.preventDefault();
+                    cancelInlineRename();
+                  }
+                }}
+                style={{
+                  backgroundColor: 'var(--bsb-surface-solid)',
+                  borderColor: 'var(--bsb-accent)',
+                }}
+                className="w-full min-w-0 h-5 px-1.5 rounded border text-[12px] font-medium text-[var(--bsb-fg)] outline-none"
+              />
+            ) : (
+              <span className="truncate font-medium">{displayTitle ?? folder.title}</span>
+            )}
           </span>
-          <span className="text-[11px] text-[var(--bsb-muted)] tabular-nums shrink-0">{folder.children.length}</span>
-        </button>
+          {!isRenamingInTree ? (
+            depth > 0 ? (
+              <>
+                <span className="text-[11px] text-[var(--bsb-muted)] tabular-nums shrink-0 group-hover:hidden group-focus-within:hidden">
+                  {folder.children.length}
+                </span>
+                <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
+                  <button
+                    type="button"
+                    title={dict.ctxRenameFolder}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setInlineRename({
+                        kind: 'folder',
+                        id: folder.id,
+                        source: 'tree',
+                        value: folder.title,
+                      });
+                    }}
+                    className="bsb-btn p-0.5 rounded text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] hover:bg-[var(--bsb-surface-solid)] cursor-pointer"
+                  >
+                    <Pencil size={12} />
+                  </button>
+                  <button
+                    type="button"
+                    title={dict.ctxDeleteFolder}
+                    onMouseDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDeleteFolder(folder).catch(() => undefined);
+                    }}
+                    className="bsb-btn p-0.5 rounded text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </div>
+              </>
+            ) : (
+              <span className="text-[11px] text-[var(--bsb-muted)] tabular-nums shrink-0">
+                {folder.children.length}
+              </span>
+            )
+          ) : null}
+        </div>
         {subFolders.map((sub) => renderFolderTree(sub, depth + 1))}
       </div>
     );
@@ -809,13 +937,20 @@ export function LibraryView({
                       displayedView.sortMode,
                       stats,
                     ).slice(0, 2);
+                    const isRenamingGridFolder =
+                      isRenamingThis &&
+                      inlineRename?.kind === 'folder' &&
+                      inlineRename.source !== 'tree';
+                    const exitingFolder = exitingIds.has(node.id);
 
                     return (
                       <div
                         key={node.id}
                         role="button"
                         tabIndex={0}
-                        draggable={!isRenamingThis}
+                        data-bsb-motion="card"
+                        data-bsb-state={exitingFolder ? 'exiting' : 'entering'}
+                        draggable={!isRenamingGridFolder}
                         onDragStart={(e) => {
                           e.stopPropagation();
                           e.dataTransfer.setData('text/plain', node.id);
@@ -828,20 +963,20 @@ export function LibraryView({
                         }}
                         onDragEnd={clearDragState}
                         onClick={() => {
-                          if (isRenamingThis) {
+                          if (isRenamingGridFolder) {
                             return;
                           }
                           setSelectedFolderId(node.id);
                         }}
                         style={getStaggerStyle(idx)}
-                        className={`bsb-animate-card bsb-library-folder min-h-[88px] h-full rounded-xl border p-3 flex flex-col justify-between text-left cursor-pointer ${
+                        className={`bsb-motion bsb-library-folder group min-h-[88px] h-full rounded-xl border p-3 flex flex-col justify-between text-left cursor-pointer ${
                           isDragging ? 'bsb-dragging' : ''
                         } ${dropClass}`}
                       >
-                        <div className="flex items-center justify-between gap-2 min-w-0">
+                        <div className="flex items-center justify-between gap-2 min-w-0 h-6">
                           <span className="flex items-center gap-2 min-w-0 flex-1">
                             <FolderIcon size={16} className="shrink-0 text-[var(--bsb-accent)]" />
-                            {isRenamingThis && inlineRename?.kind === 'folder' ? (
+                            {isRenamingGridFolder && inlineRename ? (
                               <input
                                 ref={renameInputRef}
                                 type="text"
@@ -874,9 +1009,44 @@ export function LibraryView({
                               <span className="truncate text-[13px] font-medium">{node.title}</span>
                             )}
                           </span>
-                          <span className="text-[11px] text-[var(--bsb-muted)] tabular-nums shrink-0">
-                            {dict.itemsCount(node.children.length)}
-                          </span>
+                          {!isRenamingGridFolder ? (
+                            <>
+                              <span className="text-[11px] text-[var(--bsb-muted)] tabular-nums shrink-0 group-hover:hidden group-focus-within:hidden">
+                                {dict.itemsCount(node.children.length)}
+                              </span>
+                              <div className="hidden group-hover:flex group-focus-within:flex items-center gap-0.5 shrink-0">
+                                <button
+                                  type="button"
+                                  title={dict.ctxRenameFolder}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setInlineRename({
+                                      kind: 'folder',
+                                      id: node.id,
+                                      source: 'grid',
+                                      value: node.title,
+                                    });
+                                  }}
+                                  className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-fg)] hover:bg-[var(--bsb-surface-solid)] cursor-pointer"
+                                >
+                                  <Pencil size={13} />
+                                </button>
+                                <button
+                                  type="button"
+                                  title={dict.ctxDeleteFolder}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteFolder(node).catch(() => undefined);
+                                  }}
+                                  className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
+                                >
+                                  <Trash2 size={13} />
+                                </button>
+                              </div>
+                            </>
+                          ) : null}
                         </div>
 
                         {/* Fixed 2-row weakened preview matching current SortMode */}

@@ -21,6 +21,7 @@ import type {
   PrivacyClientSummary,
   RootSlot,
   TopBarFolderChildrenResponse,
+  TopBarFolderSummary,
   TopBarInitialView,
   TopBarSearchEntry,
   TopBarStripItem,
@@ -53,11 +54,20 @@ interface TopBarAppProps {
   readonly onRegisterClose?: (closeFn: (() => void) | null) => void;
 }
 
-interface ContextMenuState {
-  readonly bookmark: Bookmark;
-  readonly x: number;
-  readonly y: number;
-}
+type ContextMenuState =
+  | {
+      readonly kind: 'bookmark';
+      readonly bookmark: Bookmark;
+      readonly x: number;
+      readonly y: number;
+    }
+  | {
+      readonly kind: 'folder';
+      readonly folder: TopBarFolderSummary;
+      readonly source: 'strip' | 'panel';
+      readonly x: number;
+      readonly y: number;
+    };
 
 interface EditModalState {
   readonly bookmark: Bookmark;
@@ -593,7 +603,7 @@ export function TopBarApp({
   );
 
   const handleTopBarMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!activeFolder || dragItem || inlineRename) {
+    if (!activeFolder || dragItem || inlineRename || contextMenu) {
       return;
     }
     const target = e.target as HTMLElement | null;
@@ -679,6 +689,11 @@ export function TopBarApp({
           folderId: current.id,
           title: trimmed,
         });
+        setActiveFolder((prev) =>
+          prev && prev.folder.id === current.id
+            ? { ...prev, folder: { ...prev.folder, title: trimmed } }
+            : prev,
+        );
         await refreshView();
       }
     } finally {
@@ -1004,7 +1019,8 @@ export function TopBarApp({
   };
 
   const showSearchInput = prefs.searchBarMode === 'input' || searchExpanded;
-  const ctxMask = retainedCtx ? privacyMasks[retainedCtx.bookmark.canonicalUrl] : undefined;
+  const ctxMask =
+    retainedCtx?.kind === 'bookmark' ? privacyMasks[retainedCtx.bookmark.canonicalUrl] : undefined;
 
   return (
     <div
@@ -1176,7 +1192,7 @@ export function TopBarApp({
                   onDrop={(e) => handleStripDrop(node, e)}
                   onDragEnd={handleEndDrag}
                   onMouseEnter={(e) => {
-                    if (!dragItem && !inlineRename) {
+                    if (!dragItem && !inlineRename && !contextMenu) {
                       openTopFolder(targetMeta, e.currentTarget);
                     }
                   }}
@@ -1185,6 +1201,17 @@ export function TopBarApp({
                       return;
                     }
                     openTopFolder(targetMeta, e.currentTarget);
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setContextMenu({
+                      kind: 'folder',
+                      folder: node,
+                      source: 'strip',
+                      x: e.clientX,
+                      y: e.clientY,
+                    });
                   }}
                   className={`bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] font-medium cursor-pointer ${
                     isDragging ? 'bsb-dragging' : ''
@@ -1246,7 +1273,7 @@ export function TopBarApp({
                 onDrop={(e) => handleStripDrop(node, e)}
                 onDragEnd={handleEndDrag}
                 onMouseEnter={() => {
-                  if (!dragItem && !inlineRename) {
+                  if (!dragItem && !inlineRename && !contextMenu) {
                     setActiveFolder(null);
                     blurEmptySearch();
                   }
@@ -1268,7 +1295,7 @@ export function TopBarApp({
                 onContextMenu={(e) => {
                   e.preventDefault();
                   e.stopPropagation();
-                  setContextMenu({ bookmark: node, x: e.clientX, y: e.clientY });
+                  setContextMenu({ kind: 'bookmark', bookmark: node, x: e.clientX, y: e.clientY });
                 }}
                 className={`bsb-topbar-item shrink-0 h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border text-[12.5px] cursor-pointer ${
                   isDragging ? 'bsb-dragging' : ''
@@ -1386,7 +1413,7 @@ export function TopBarApp({
                       ).catch(() => undefined);
                     }}
                     onMouseEnter={(e) => {
-                      if (!dragItem && !inlineRename) {
+                      if (!dragItem && !inlineRename && !contextMenu) {
                         openTopFolder(targetMeta, e.currentTarget);
                       }
                     }}
@@ -1485,7 +1512,12 @@ export function TopBarApp({
             getCachedFolderChildren={getCachedFolderChildren}
             onFocusDepthChange={setActiveKeyboardDepth}
             onOpenBookmark={handleOpenBookmark}
-            onContextMenuBookmark={(bookmark, x, y) => setContextMenu({ bookmark, x, y })}
+            onContextMenuBookmark={(bookmark, x, y) =>
+              setContextMenu({ kind: 'bookmark', bookmark, x, y })
+            }
+            onContextMenuFolder={(folder, x, y) =>
+              setContextMenu({ kind: 'folder', folder, source: 'panel', x, y })
+            }
             onChangeInlineRename={(value) => {
               setInlineRename((prev) => (prev ? { ...prev, value } : null));
             }}
@@ -1582,7 +1614,7 @@ export function TopBarApp({
                     onContextMenu={(e) => {
                       e.preventDefault();
                       e.stopPropagation();
-                      setContextMenu({ bookmark: entry.bookmark, x: e.clientX, y: e.clientY });
+                      setContextMenu({ kind: 'bookmark', bookmark: entry.bookmark, x: e.clientX, y: e.clientY });
                     }}
                     className="bsb-panel-item flex items-center gap-2 px-2.5 py-2 rounded-lg border text-left cursor-pointer"
                   >
@@ -1655,7 +1687,10 @@ export function TopBarApp({
           onClick={(e) => e.stopPropagation()}
           style={{
             position: 'fixed',
-            top: Math.min(retainedCtx.y, window.innerHeight - 280),
+            top: Math.min(
+              retainedCtx.y,
+              window.innerHeight - (retainedCtx.kind === 'folder' ? 160 : 280),
+            ),
             left: Math.min(retainedCtx.x, window.innerWidth - 216),
             zIndex: 2147483647,
             backgroundColor: 'var(--bsb-surface-solid)',
@@ -1664,127 +1699,199 @@ export function TopBarApp({
           }}
           className="bsb-motion pointer-events-auto w-[208px] rounded-xl border p-1.5 text-[12px] text-[var(--bsb-fg)] space-y-0.5"
         >
-          <button
-            type="button"
-            onClick={() => {
-              handleOpenBookmark(retainedCtx.bookmark, 'current-tab');
-              setContextMenu(null);
-            }}
-            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
-          >
-            <ExternalLink size={13} className="text-[var(--bsb-muted)]" />
-            <span>{dict.ctxOpenCurrent}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              handleOpenBookmark(retainedCtx.bookmark, 'background-tab');
-              setContextMenu(null);
-            }}
-            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
-          >
-            <ExternalLink size={13} className="text-[var(--bsb-muted)]" />
-            <span>{dict.ctxOpenBackground}</span>
-          </button>
-          {!ctxMask ? (
-            <button
-              type="button"
-              onClick={() => {
-                navigator.clipboard.writeText(retainedCtx.bookmark.url).catch(() => undefined);
-                setContextMenu(null);
-              }}
-              className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
-            >
-              <Copy size={13} className="text-[var(--bsb-muted)]" />
-              <span>{dict.ctxCopyUrl}</span>
-            </button>
-          ) : null}
-
-          <div style={{ backgroundColor: 'var(--bsb-border)' }} className="h-px my-1" />
-
-          {ctxMask ? (
+          {retainedCtx.kind === 'folder' ? (
             <>
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  const targetFolder = retainedCtx.folder;
                   setContextMenu(null);
+                  await sendBackgroundRequest({
+                    type: 'BOOKMARK_CURRENT_PAGE',
+                    title: document.title || window.location.href,
+                    url: window.location.href,
+                    parentId: targetFolder.id,
+                  });
+                  await refreshView();
+                  pushNotice(dict.bookmarked);
+                }}
+                className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+              >
+                <BookmarkPlus size={13} className="text-[var(--bsb-muted)]" />
+                <span>{dict.ctxBookmarkPageHere}</span>
+              </button>
+
+              <div style={{ backgroundColor: 'var(--bsb-border)' }} className="h-px my-1" />
+
+              <button
+                type="button"
+                onClick={() => {
+                  const targetFolder = retainedCtx.folder;
+                  const fromStrip = retainedCtx.source === 'strip';
+                  setContextMenu(null);
+                  if (fromStrip && activeFolder?.folder.id === targetFolder.id) {
+                    setActiveFolder(null);
+                  }
                   setInlineRename({
-                    kind: 'privacy',
-                    id: retainedCtx.bookmark.id,
-                    canonicalUrl: retainedCtx.bookmark.canonicalUrl,
-                    value: ctxMask.aliasTitle,
+                    kind: 'folder',
+                    id: targetFolder.id,
+                    value: targetFolder.title,
                   });
                 }}
                 className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
               >
                 <Pencil size={13} className="text-[var(--bsb-muted)]" />
-                <span>{dict.ctxRenamePrivacy}</span>
+                <span>{dict.ctxRenameFolder}</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const targetFolder = retainedCtx.folder;
+                  setContextMenu(null);
+                  const res = await sendBackgroundRequest({
+                    type: 'DELETE_BOOKMARK_FOLDER',
+                    folderId: targetFolder.id,
+                  });
+                  if (activeFolder?.folder.id === targetFolder.id) {
+                    setActiveFolder(null);
+                  }
+                  if (res.deleted) {
+                    await refreshView();
+                    pushNotice(dict.folderDeletedNotice(targetFolder.title));
+                  }
+                }}
+                style={{ color: 'var(--bsb-danger)' }}
+                className="bsb-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bsb-danger-soft)] cursor-pointer text-left"
+              >
+                <Trash2 size={13} />
+                <span>{dict.ctxDeleteFolder}</span>
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  handleOpenBookmark(retainedCtx.bookmark, 'current-tab');
+                  setContextMenu(null);
+                }}
+                className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+              >
+                <ExternalLink size={13} className="text-[var(--bsb-muted)]" />
+                <span>{dict.ctxOpenCurrent}</span>
               </button>
               <button
                 type="button"
                 onClick={() => {
-                  handleUnmarkPrivacyClick(retainedCtx.bookmark).catch(() => undefined);
+                  handleOpenBookmark(retainedCtx.bookmark, 'background-tab');
+                  setContextMenu(null);
                 }}
                 className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
               >
-                <Eye size={13} className="text-[var(--bsb-accent)]" />
-                <span>{dict.ctxUnmarkPrivacy}</span>
+                <ExternalLink size={13} className="text-[var(--bsb-muted)]" />
+                <span>{dict.ctxOpenBackground}</span>
+              </button>
+              {!ctxMask ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard.writeText(retainedCtx.bookmark.url).catch(() => undefined);
+                    setContextMenu(null);
+                  }}
+                  className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+                >
+                  <Copy size={13} className="text-[var(--bsb-muted)]" />
+                  <span>{dict.ctxCopyUrl}</span>
+                </button>
+              ) : null}
+
+              <div style={{ backgroundColor: 'var(--bsb-border)' }} className="h-px my-1" />
+
+              {ctxMask ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContextMenu(null);
+                      setInlineRename({
+                        kind: 'privacy',
+                        id: retainedCtx.bookmark.id,
+                        canonicalUrl: retainedCtx.bookmark.canonicalUrl,
+                        value: ctxMask.aliasTitle,
+                      });
+                    }}
+                    className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+                  >
+                    <Pencil size={13} className="text-[var(--bsb-muted)]" />
+                    <span>{dict.ctxRenamePrivacy}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleUnmarkPrivacyClick(retainedCtx.bookmark).catch(() => undefined);
+                    }}
+                    className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+                  >
+                    <Eye size={13} className="text-[var(--bsb-accent)]" />
+                    <span>{dict.ctxUnmarkPrivacy}</span>
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleMarkPrivacyClick(retainedCtx.bookmark).catch(() => undefined);
+                  }}
+                  className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+                >
+                  <EyeOff size={13} className="text-[var(--bsb-accent)]" />
+                  <span>{dict.ctxMarkPrivacy}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => handleEditBookmarkClick(retainedCtx.bookmark)}
+                className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+              >
+                <Pencil size={13} className="text-[var(--bsb-muted)]" />
+                <span>{dict.ctxEdit}</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await sendBackgroundRequest({
+                    type: 'RESET_URL_STATS',
+                    canonicalUrl: retainedCtx.bookmark.canonicalUrl,
+                  });
+                  setStatsMap((prev) => {
+                    const next = { ...prev };
+                    delete next[retainedCtx.bookmark.canonicalUrl];
+                    return next;
+                  });
+                  setContextMenu(null);
+                  await refreshView();
+                }}
+                className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
+              >
+                <RotateCcw size={13} className="text-[var(--bsb-muted)]" />
+                <span>{dict.ctxResetStats}</span>
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await sendBackgroundRequest({ type: 'DELETE_BOOKMARK', id: retainedCtx.bookmark.id });
+                  setContextMenu(null);
+                  await refreshView();
+                }}
+                style={{ color: 'var(--bsb-danger)' }}
+                className="bsb-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bsb-danger-soft)] cursor-pointer text-left"
+              >
+                <Trash2 size={13} />
+                <span>{dict.ctxDelete}</span>
               </button>
             </>
-          ) : (
-            <button
-              type="button"
-              onClick={() => {
-                handleMarkPrivacyClick(retainedCtx.bookmark).catch(() => undefined);
-              }}
-              className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
-            >
-              <EyeOff size={13} className="text-[var(--bsb-accent)]" />
-              <span>{dict.ctxMarkPrivacy}</span>
-            </button>
           )}
-
-          <button
-            type="button"
-            onClick={() => handleEditBookmarkClick(retainedCtx.bookmark)}
-            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
-          >
-            <Pencil size={13} className="text-[var(--bsb-muted)]" />
-            <span>{dict.ctxEdit}</span>
-          </button>
-          <button
-            type="button"
-            onClick={async () => {
-              await sendBackgroundRequest({
-                type: 'RESET_URL_STATS',
-                canonicalUrl: retainedCtx.bookmark.canonicalUrl,
-              });
-              setStatsMap((prev) => {
-                const next = { ...prev };
-                delete next[retainedCtx.bookmark.canonicalUrl];
-                return next;
-              });
-              setContextMenu(null);
-              await refreshView();
-            }}
-            className="bsb-panel-item w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg border cursor-pointer text-left"
-          >
-            <RotateCcw size={13} className="text-[var(--bsb-muted)]" />
-            <span>{dict.ctxResetStats}</span>
-          </button>
-          <button
-            type="button"
-            onClick={async () => {
-              await sendBackgroundRequest({ type: 'DELETE_BOOKMARK', id: retainedCtx.bookmark.id });
-              setContextMenu(null);
-              await refreshView();
-            }}
-            style={{ color: 'var(--bsb-danger)' }}
-            className="bsb-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bsb-danger-soft)] cursor-pointer text-left"
-          >
-            <Trash2 size={13} />
-            <span>{dict.ctxDelete}</span>
-          </button>
         </div>
       ) : null}
 

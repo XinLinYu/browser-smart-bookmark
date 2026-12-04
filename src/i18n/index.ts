@@ -35,6 +35,14 @@ const ZH_CN = {
   ctxEdit: '编辑书签',
   ctxResetStats: '重置访问统计',
   ctxDelete: '删除书签',
+  ctxBookmarkPageHere: '收藏当前页到此文件夹',
+  ctxRenameFolder: '重命名文件夹',
+  ctxDeleteFolder: '删除文件夹',
+  folderDeletedNotice: (title: string) => `已删除文件夹「${title}」，可在撤回快照中恢复`,
+  folderDeletedBanner: (title: string, bookmarkCount: number) =>
+    bookmarkCount > 0
+      ? `已删除文件夹「${title}」（含 ${bookmarkCount} 条书签）`
+      : `已删除文件夹「${title}」`,
   ctxMarkPrivacy: '标记隐私',
   ctxUnmarkPrivacy: '取消隐私伪装',
   ctxRenamePrivacy: '修改伪装名称',
@@ -366,6 +374,14 @@ const EN: Dictionary = {
   ctxEdit: 'Edit bookmark',
   ctxResetStats: 'Reset visit stats',
   ctxDelete: 'Delete bookmark',
+  ctxBookmarkPageHere: 'Bookmark page here',
+  ctxRenameFolder: 'Rename folder',
+  ctxDeleteFolder: 'Delete folder',
+  folderDeletedNotice: (title: string) => `Deleted folder "${title}" — restorable from Undo Snapshots`,
+  folderDeletedBanner: (title: string, bookmarkCount: number) =>
+    bookmarkCount > 0
+      ? `Deleted folder "${title}" (${bookmarkCount} bookmarks)`
+      : `Deleted folder "${title}"`,
   ctxMarkPrivacy: 'Mark as private',
   ctxUnmarkPrivacy: 'Remove privacy mask',
   ctxRenamePrivacy: 'Rename disguise',

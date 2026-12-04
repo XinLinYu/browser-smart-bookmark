@@ -46,6 +46,7 @@ export interface InlineRenameState {
   readonly kind: 'privacy' | 'folder';
   readonly id: string;
   readonly canonicalUrl?: CanonicalUrl;
+  readonly source?: 'grid' | 'tree';
   readonly value: string;
 }
 
@@ -106,6 +107,7 @@ export interface FolderPanelProps {
   readonly onFocusDepthChange: (depth: number) => void;
   readonly onOpenBookmark: (bookmark: Bookmark, disposition: 'new-tab' | 'background-tab' | 'current-tab') => void;
   readonly onContextMenuBookmark: (bookmark: Bookmark, clientX: number, clientY: number) => void;
+  readonly onContextMenuFolder: (folder: TopBarFolderSummary, clientX: number, clientY: number) => void;
   readonly onChangeInlineRename: (value: string) => void;
   readonly onCommitInlineRename: () => void;
   readonly onCancelInlineRename: () => void;
@@ -149,6 +151,7 @@ export function FolderPanel({
   onFocusDepthChange,
   onOpenBookmark,
   onContextMenuBookmark,
+  onContextMenuFolder,
   onChangeInlineRename,
   onCommitInlineRename,
   onCancelInlineRename,
@@ -259,16 +262,24 @@ export function FolderPanel({
     [loadedItems, sortMode, frozenStats],
   );
 
-  // If the active subfolder was moved away or deleted during a refresh, close its flyout cleanly.
+  // Keep open subfolder flyout in sync if it was deleted, moved, or renamed during a refresh.
   useEffect(() => {
     if (!activeSub || !loadedItems) {
       return;
     }
-    const stillExists = loadedItems.some(
-      (item) => item.kind === 'folder' && item.id === activeSub.folder.id,
+    const matched = loadedItems.find(
+      (item): item is TopBarFolderSummary => item.kind === 'folder' && item.id === activeSub.folder.id,
     );
-    if (!stillExists) {
+    if (!matched) {
       setActiveSub(null);
+      return;
+    }
+    if (matched.title !== activeSub.folder.title) {
+      setActiveSub((prev) =>
+        prev && prev.folder.id === matched.id
+          ? { ...prev, folder: { ...prev.folder, title: matched.title } }
+          : prev,
+      );
     }
   }, [activeSub, loadedItems]);
 
@@ -817,6 +828,11 @@ export function FolderPanel({
                           e.stopPropagation();
                           toggleSubfolder(node, e.currentTarget);
                         }}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          onContextMenuFolder(node, e.clientX, e.clientY);
+                        }}
                         className={`bsb-panel-folder group flex items-center justify-between gap-2 px-2.5 rounded-lg border text-left cursor-pointer ${
                           isDragging ? 'bsb-dragging' : ''
                         } ${dropClass}`}
@@ -1034,6 +1050,7 @@ export function FolderPanel({
           onFocusDepthChange={onFocusDepthChange}
           onOpenBookmark={onOpenBookmark}
           onContextMenuBookmark={onContextMenuBookmark}
+          onContextMenuFolder={onContextMenuFolder}
           onChangeInlineRename={onChangeInlineRename}
           onCommitInlineRename={onCommitInlineRename}
           onCancelInlineRename={onCancelInlineRename}

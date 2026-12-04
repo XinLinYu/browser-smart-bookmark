@@ -13,6 +13,7 @@ import type {
 import {
   createBookmarkInFolder,
   deleteBookmarksWithSnapshot,
+  deleteFolderWithSnapshot,
   findFolderById,
   initBookmarkUrlIndexSync,
   loadRootTrees,
@@ -494,6 +495,17 @@ async function handleRequest(
   if (request.type === 'RENAME_BOOKMARK_FOLDER') {
     const renamed = await renameBookmarkFolder(request.folderId, request.title);
     return { renamed };
+  }
+
+  if (request.type === 'DELETE_BOOKMARK_FOLDER') {
+    const result = await deleteFolderWithSnapshot(request.folderId);
+    if (!result) {
+      return { deleted: false, removedBookmarks: 0 };
+    }
+    for (const removedId of result.removedBookmarkIds) {
+      recordBookmarkUrlIndexRemove(removedId);
+    }
+    return { deleted: true, removedBookmarks: result.removedBookmarkIds.length };
   }
 
   throw new Error('Unsupported background request');

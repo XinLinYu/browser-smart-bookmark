@@ -455,7 +455,10 @@ export function TransferView({
                           {getReasonLabel(snap.reason)}
                         </span>
                         <span className="tabular-nums">
-                          {dict.itemsCount(snap.items.length + (snap.replacements?.length ?? 0))}
+                          {dict.itemsCount(
+                            snap.items.length + (snap.replacements?.length ?? 0) ||
+                              (snap.treeBackup?.reduce((acc, b) => acc + b.nodes.length, 0) ?? 0),
+                          )}
                         </span>
                       </div>
                       <div className="text-[11px] text-[var(--bsb-muted)] tabular-nums">

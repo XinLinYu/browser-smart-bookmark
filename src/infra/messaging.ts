@@ -87,6 +87,10 @@ export type BackgroundRequest =
       readonly type: 'RENAME_BOOKMARK_FOLDER';
       readonly folderId: string;
       readonly title: string;
+    }
+  | {
+      readonly type: 'DELETE_BOOKMARK_FOLDER';
+      readonly folderId: string;
     };
 
 export interface BackgroundResponseMap {
@@ -132,6 +136,7 @@ export interface BackgroundResponseMap {
     readonly title: string;
   } | null;
   RENAME_BOOKMARK_FOLDER: { readonly renamed: boolean };
+  DELETE_BOOKMARK_FOLDER: { readonly deleted: boolean; readonly removedBookmarks: number };
 }
 
 export type ContentScriptEvent =

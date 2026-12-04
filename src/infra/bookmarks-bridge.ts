@@ -1349,6 +1349,140 @@ export async function deleteBookmarksWithSnapshot(
   return snapshot;
 }
 
+export async function deleteFolderWithSnapshot(
+  folderId: string,
+): Promise<{ readonly snapshot: TrashSnapshot; readonly removedBookmarkIds: readonly string[] } | null> {
+  const roots = await loadRootTrees();
+
+  interface LocatedFolder {
+    readonly rootSlot: RootSlot;
+    readonly rootFolder: Folder;
+    readonly folder: Folder;
+    readonly ancestorIdPath: readonly string[];
+    readonly ancestorTitlePath: readonly string[];
+  }
+
+  let located: LocatedFolder | null = null;
+  const searchChildren = (
+    parent: Folder,
+    rootSlot: RootSlot,
+    rootFolder: Folder,
+    idPath: readonly string[],
+    titlePath: readonly string[],
+  ): void => {
+    if (located) {
+      return;
+    }
+    for (const child of parent.children) {
+      if (child.kind !== 'folder') {
+        continue;
+      }
+      if (child.id === folderId) {
+        located = {
+          rootSlot,
+          rootFolder,
+          folder: child,
+          ancestorIdPath: idPath,
+          ancestorTitlePath: titlePath,
+        };
+        return;
+      }
+      searchChildren(child, rootSlot, rootFolder, [...idPath, child.id], [...titlePath, child.title]);
+      if (located) {
+        return;
+      }
+    }
+  };
+
+  for (const slot of ROOT_SLOTS) {
+    for (const rootFolder of roots[slot]) {
+      if (rootFolder.id === folderId) {
+        return null;
+      }
+      searchChildren(rootFolder, slot, rootFolder, [], []);
+      if (located) {
+        break;
+      }
+    }
+    if (located) {
+      break;
+    }
+  }
+
+  if (!located) {
+    return null;
+  }
+
+  const target: LocatedFolder = located;
+  const statsMap = await getAllUrlStatsMap();
+  const items: TrashItem[] = [];
+  const statsBackup: Record<CanonicalUrl, UrlStats> = {};
+  const removedBookmarkIds: string[] = [];
+
+  const collectBookmarks = (
+    folder: Folder,
+    idPath: readonly string[],
+    titlePath: readonly string[],
+  ): void => {
+    for (const child of folder.children) {
+      if (child.kind === 'folder') {
+        collectBookmarks(child, [...idPath, child.id], [...titlePath, child.title]);
+        continue;
+      }
+      removedBookmarkIds.push(child.id);
+      items.push({
+        rootSlot: target.rootSlot,
+        rootId: target.rootFolder.id,
+        ...(target.rootFolder.syncing !== undefined ? { syncing: target.rootFolder.syncing } : {}),
+        parentId: child.parentId,
+        folderIdPath: idPath,
+        folderPath: titlePath,
+        title: child.title,
+        url: child.url,
+        dateAdded: child.dateAdded,
+      });
+      const stats = statsMap[child.canonicalUrl];
+      if (stats) {
+        statsBackup[child.canonicalUrl] = cloneUrlStats(stats);
+      }
+    }
+  };
+
+  collectBookmarks(
+    target.folder,
+    [...target.ancestorIdPath, target.folder.id],
+    [...target.ancestorTitlePath, target.folder.title],
+  );
+
+  const treeBackup: TrashRootBackup[] = [
+    {
+      rootSlot: target.rootSlot,
+      rootId: target.rootFolder.id,
+      ...(target.rootFolder.syncing !== undefined ? { syncing: target.rootFolder.syncing } : {}),
+      parentId: target.folder.parentId,
+      folderIdPath: target.ancestorIdPath,
+      folderPath: target.ancestorTitlePath,
+      nodes: toExportNodes([target.folder]),
+    },
+  ];
+
+  const snapshot: TrashSnapshot = {
+    id: crypto.randomUUID(),
+    createdAt: Date.now(),
+    reason: 'delete',
+    items,
+    treeBackup,
+    statsBackup,
+  };
+  await saveTrashSnapshot(snapshot);
+
+  await runInBookmarkBatch(async () => {
+    await browser.bookmarks.removeTree(folderId);
+  });
+
+  return { snapshot, removedBookmarkIds };
+}
+
 export async function mergeDuplicateBookmarksWithSnapshot(
   keepId: string,
   removeIds: readonly string[],
@@ -2672,10 +2806,11 @@ async function restoreTrashSnapshotInternal(snapshot: TrashSnapshot, locale: Loc
       }
       const nodeKey = `${keyPrefix}/${i}`;
       if (node.kind === 'folder') {
+        const existingFolderId = getLiveRestoredFolderId(nodeKey, parentId, node.title);
         const folderId =
-          getLiveRestoredFolderId(nodeKey, parentId, node.title) ??
-          (await createTrackedFolder(nodeKey, parentId, node.title, rootSlot));
-        count += await restoreTreeNodes(folderId, node.children, nodeKey, rootSlot);
+          existingFolderId ?? (await createTrackedFolder(nodeKey, parentId, node.title, rootSlot));
+        const childRestored = await restoreTreeNodes(folderId, node.children, nodeKey, rootSlot);
+        count += childRestored + (existingFolderId === null && node.children.length === 0 ? 1 : 0);
         continue;
       }
 
@@ -2710,14 +2845,24 @@ async function restoreTrashSnapshotInternal(snapshot: TrashSnapshot, locale: Loc
         if (!rootBackup) {
           continue;
         }
-        const containerId = await resolveSlotContainerId(
-          roots,
-          rootBackup.rootSlot,
-          locale,
-          cache,
-          rootBackup.rootId,
-          rootBackup.syncing,
-        );
+        const containerId =
+          rootBackup.parentId || (rootBackup.folderPath && rootBackup.folderPath.length > 0)
+            ? await resolveItemParentId({
+                rootSlot: rootBackup.rootSlot,
+                ...(rootBackup.rootId ? { rootId: rootBackup.rootId } : {}),
+                ...(rootBackup.syncing !== undefined ? { syncing: rootBackup.syncing } : {}),
+                ...(rootBackup.parentId ? { parentId: rootBackup.parentId } : {}),
+                ...(rootBackup.folderIdPath ? { folderIdPath: rootBackup.folderIdPath } : {}),
+                folderPath: rootBackup.folderPath ?? [],
+              })
+            : await resolveSlotContainerId(
+                roots,
+                rootBackup.rootSlot,
+                locale,
+                cache,
+                rootBackup.rootId,
+                rootBackup.syncing,
+              );
         if (!containerId) {
           continue;
         }

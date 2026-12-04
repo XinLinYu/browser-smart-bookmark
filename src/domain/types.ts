@@ -123,6 +123,9 @@ export interface TrashRootBackup {
   readonly rootSlot: RootSlot;
   readonly rootId?: string;
   readonly syncing?: boolean;
+  readonly parentId?: string;
+  readonly folderIdPath?: readonly string[];
+  readonly folderPath?: readonly string[];
   readonly nodes: readonly ExportTreeNode[];
 }
 

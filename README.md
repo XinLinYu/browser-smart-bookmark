@@ -65,7 +65,7 @@ Move your cursor gently to the top edge of any webpage to reveal your native boo
 - **Smooth wide-folder navigation**: Large multi-column panels expand cleanly within your viewport with subtle edge fade indicators, clickable left/right column scroll arrows, vertical mouse-wheel horizontal scrolling, and `←` / `→` keyboard auto-scroll.
 - **Drag & drop right in the Top Bar**: Reorder bookmarks and folders anywhere across the top strip, multi-column panels, and cascading subfolders, drop items into folders (hold 450 ms over a folder to pop it open while dragging), or drop one bookmark onto another to merge them into a new folder with instant inline naming. Manual reordering automatically switches to *Native Order*, where folders and bookmarks mix freely.
 - **Smart sorting without scrambling**: Sort inside folders by *Recency*, *Most Visited*, *Date Added*, or *Native Order*—dynamic modes keep your browser's underlying bookmark tree untouched.
-- **Handy right-click menu**: Open in current or background tab, copy URL, edit title/link inline, **Mark as private** (or rename/remove Privacy Mask), reset visit count, or delete with automatic backup.
+- **Handy right-click menu**: Right-click any bookmark to open in current/background tab, copy URL, edit inline, **Mark as private** (or rename/remove Privacy Mask), reset visit count, or delete; right-click any folder (on the top bar or inside panels) to save the current page directly into it, rename inline, or delete with automatic undo backup.
 
 <p align="center">
   <img src="docs/images/en/topbar-columns.png" alt="Hover Top Bookmark Bar with Multi-Column Folder Panel" width="920" />
@@ -118,7 +118,7 @@ Press `Alt + B` on a New Tab / restricted page or click the grid icon to open th
 
 The **Library** view gives you a full folder tree on the left (automatically labeling *Account* and *Local* roots if your browser has both), instant search and sorting across the top, and an airy multi-column bookmark grid for effortless browsing, editing, and cleanup with one-click Undo:
 
-- **Uniform folder cards with 2-line previews**: Folder cards share the same crisp height as bookmark cards across folder-only and mixed rows, showing a subtle 2-line faded preview of the top two items inside (following your active sort order, with folder icons for nested subfolders and full Privacy Mask protection).
+- **Uniform folder cards with 2-line previews**: Folder cards share the same crisp height as bookmark cards across folder-only and mixed rows, showing a subtle 2-line faded preview of the top two items inside (following your active sort order, with folder icons for nested subfolders and full Privacy Mask protection), plus hover rename and delete actions on folder cards and the sidebar tree with one-click Undo.
 - **Full drag-and-drop organization**: Reorder folders and bookmarks in the grid, drag items onto folder cards or directly into the left folder tree, or drop one bookmark onto another to merge them into a new folder with auto-focused inline naming.
 - **One-click Privacy Mask & smooth transitions**: Mask or unmask any bookmark straight from the card's top-right action bar, and glide between folders with smooth, flicker-free staggered card animations.
 
@@ -235,7 +235,7 @@ No developer tools needed—grab the ready-to-use package from the [Releases](ht
 | **Address bar quick search** | Type `bm`, press `Space`, then type a title, URL, folder name, or Pinyin |
 | **Open in background tab** | Middle-click (or `Ctrl` / `Cmd` + Click) any bookmark |
 | **Keep subfolders open side-by-side** | Click a subfolder to expand beside its parent; click it again to fold back |
-| **Quick bookmark actions** | Right-click any bookmark in the Top Bar to copy URL, edit, mark/unmark Privacy Mask, reset visit stats, or delete |
+| **Quick bookmark & folder actions** | Right-click any bookmark in the Top Bar to copy URL, edit, mark/unmark Privacy Mask, reset visit stats, or delete; right-click any folder to bookmark the current page there, rename inline, or delete |
 | **Drag & drop to organize** | Drag near an item's edge to reorder, drop on a folder to move in (hold 450 ms in Top Bar to pop open), or drop a bookmark onto another to merge into a new folder |
 | **Disguise private bookmarks** | Right-click in Top Bar or click the mask icon on a Workbench card to replace its icon & title with a random letter badge and editable alias; verify with master password or System PIN to restore |
 | **Scroll wide folders smoothly** | Use your mouse wheel anywhere inside a multi-column folder panel, click the left/right edge scroll arrows, or navigate with `←` / `→` keys |

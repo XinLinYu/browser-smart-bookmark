@@ -30,6 +30,7 @@ import type {
 import { getDict } from '../i18n';
 import { sendBackgroundRequest } from '../infra/messaging';
 import { BookmarkIcon } from './BookmarkIcon';
+import { DeleteConfirmModal, type DeleteConfirmTarget } from './DeleteConfirmModal';
 import {
   type DragPayload,
   type DropHintState,
@@ -80,6 +81,10 @@ interface PrivacyModalState {
   readonly bookmark: Bookmark;
 }
 
+type DeleteConfirmState =
+  | { readonly kind: 'bookmark'; readonly bookmark: Bookmark }
+  | { readonly kind: 'folder'; readonly folder: TopBarFolderSummary };
+
 function resolveTheme(mode: TopBarInitialView['preferences']['theme']): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') {
     return mode;
@@ -112,6 +117,7 @@ export function TopBarApp({
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [editModal, setEditModal] = useState<EditModalState | null>(null);
   const [privacyModal, setPrivacyModal] = useState<PrivacyModalState | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(null);
   const [inlineRename, setInlineRename] = useState<InlineRenameState | null>(null);
   const [dragItem, setDragItem] = useState<DragPayload | null>(null);
   const [dropHint, setDropHint] = useState<DropHintState | null>(null);
@@ -316,6 +322,7 @@ export function TopBarApp({
     contextMenu ||
       editModal ||
       privacyModal ||
+      deleteConfirm ||
       inlineRename ||
       dragItem ||
       searchFocused ||
@@ -658,6 +665,31 @@ export function TopBarApp({
     setEditModal(null);
     await refreshView();
   };
+
+  const handleConfirmDelete = useCallback(async () => {
+    if (!deleteConfirm) {
+      return;
+    }
+    if (deleteConfirm.kind === 'folder') {
+      const targetFolder = deleteConfirm.folder;
+      const res = await sendBackgroundRequest({
+        type: 'DELETE_BOOKMARK_FOLDER',
+        folderId: targetFolder.id,
+      });
+      if (activeFolder?.folder.id === targetFolder.id) {
+        setActiveFolder(null);
+      }
+      setDeleteConfirm(null);
+      if (res.deleted) {
+        await refreshView();
+        pushNotice(dict.folderDeletedNotice(targetFolder.title));
+      }
+      return;
+    }
+    await sendBackgroundRequest({ type: 'DELETE_BOOKMARK', id: deleteConfirm.bookmark.id });
+    setDeleteConfirm(null);
+    await refreshView();
+  }, [activeFolder?.folder.id, deleteConfirm, dict, pushNotice, refreshView]);
 
   // --- Inline Rename (Privacy Alias & Newly Merged Folder) ---
 
@@ -1021,6 +1053,23 @@ export function TopBarApp({
   const showSearchInput = prefs.searchBarMode === 'input' || searchExpanded;
   const ctxMask =
     retainedCtx?.kind === 'bookmark' ? privacyMasks[retainedCtx.bookmark.canonicalUrl] : undefined;
+  const deleteConfirmTarget: DeleteConfirmTarget | null = (() => {
+    if (!deleteConfirm) {
+      return null;
+    }
+    if (deleteConfirm.kind === 'folder') {
+      return {
+        kind: 'folder',
+        title: deleteConfirm.folder.title,
+      };
+    }
+    const mask = privacyMasks[deleteConfirm.bookmark.canonicalUrl];
+    return {
+      kind: 'bookmark',
+      title: mask ? mask.aliasTitle : deleteConfirm.bookmark.title,
+      ...(mask ? {} : { subtitle: deleteConfirm.bookmark.url }),
+    };
+  })();
 
   return (
     <div
@@ -1745,20 +1794,10 @@ export function TopBarApp({
               </button>
               <button
                 type="button"
-                onClick={async () => {
+                onClick={() => {
                   const targetFolder = retainedCtx.folder;
                   setContextMenu(null);
-                  const res = await sendBackgroundRequest({
-                    type: 'DELETE_BOOKMARK_FOLDER',
-                    folderId: targetFolder.id,
-                  });
-                  if (activeFolder?.folder.id === targetFolder.id) {
-                    setActiveFolder(null);
-                  }
-                  if (res.deleted) {
-                    await refreshView();
-                    pushNotice(dict.folderDeletedNotice(targetFolder.title));
-                  }
+                  setDeleteConfirm({ kind: 'folder', folder: targetFolder });
                 }}
                 style={{ color: 'var(--bsb-danger)' }}
                 className="bsb-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bsb-danger-soft)] cursor-pointer text-left"
@@ -1879,10 +1918,10 @@ export function TopBarApp({
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  await sendBackgroundRequest({ type: 'DELETE_BOOKMARK', id: retainedCtx.bookmark.id });
+                onClick={() => {
+                  const targetBookmark = retainedCtx.bookmark;
                   setContextMenu(null);
-                  await refreshView();
+                  setDeleteConfirm({ kind: 'bookmark', bookmark: targetBookmark });
                 }}
                 style={{ color: 'var(--bsb-danger)' }}
                 className="bsb-btn w-full flex items-center gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--bsb-danger-soft)] cursor-pointer text-left"
@@ -1981,6 +2020,15 @@ export function TopBarApp({
         onVerifyPassword={handleVerifyPrivacyPassword}
         onTriggerSystemPin={handleTriggerSystemPin}
         onClose={() => setPrivacyModal(null)}
+        onMouseEnter={cancelHoverDismiss}
+      />
+
+      {/* Delete Confirmation Modal */}
+      <DeleteConfirmModal
+        target={deleteConfirmTarget}
+        locale={prefs.locale}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteConfirm(null)}
         onMouseEnter={cancelHoverDismiss}
       />
     </div>

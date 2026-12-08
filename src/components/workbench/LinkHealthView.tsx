@@ -11,10 +11,11 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { browser } from 'wxt/browser';
 import { flattenRootTrees } from '../../domain/dedup';
 import type {
+  Bookmark,
   CanonicalUrl,
   LinkHealthRecord,
   LinkHealthStatus,
@@ -30,6 +31,7 @@ import {
 } from '../../infra/bookmarks-bridge';
 import { db } from '../../infra/db';
 import { probeLinkHealth } from '../../infra/link-checker';
+import { DeleteConfirmModal } from '../DeleteConfirmModal';
 import {
   Collapse,
   getStaggerStyle,
@@ -49,6 +51,7 @@ interface LinkHealthViewProps {
 
 type ConfirmModalState =
   | { readonly kind: 'clean-dead'; readonly bookmarkIds: readonly string[] }
+  | { readonly kind: 'delete-selected'; readonly bookmarkIds: readonly string[] }
   | { readonly kind: 'replace-redirected'; readonly targets: readonly RedirectReplaceTarget[] };
 
 export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkHealthViewProps) {
@@ -67,9 +70,25 @@ export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkH
   const [exitingIds, setExitingIds] = useState<Set<string>>(new Set());
   const [recheckingUrls, setRecheckingUrls] = useState<Set<CanonicalUrl>>(new Set());
   const [confirmModal, setConfirmModal] = useState<ConfirmModalState | null>(null);
+  const [deleteConfirmBookmark, setDeleteConfirmBookmark] = useState<Bookmark | null>(null);
 
   const modalPresence = usePresence(confirmModal !== null, 150);
   const retainedModal = useRetainedValue(confirmModal, modalPresence.mounted);
+
+  useEffect(() => {
+    if (!confirmModal) {
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') {
+        return;
+      }
+      e.preventDefault();
+      setConfirmModal(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [confirmModal]);
 
   const counts = useMemo(() => {
     const out: Record<'all' | LinkHealthStatus, number> = {
@@ -297,7 +316,7 @@ export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkH
       return;
     }
     setConfirmModal(null);
-    if (modal.kind === 'clean-dead') {
+    if (modal.kind === 'clean-dead' || modal.kind === 'delete-selected') {
       await executeDeleteBookmarks(modal.bookmarkIds);
       return;
     }
@@ -687,7 +706,7 @@ export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkH
                               type="button"
                               disabled={busyAction}
                               onClick={() => {
-                                executeDeleteBookmarks([entry.bookmark.id]).catch(() => undefined);
+                                setDeleteConfirmBookmark(entry.bookmark);
                               }}
                               title={dict.healthActionDelete}
                               className="bsb-btn h-7 w-7 rounded-lg inline-flex items-center justify-center text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer disabled:opacity-50"
@@ -748,7 +767,10 @@ export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkH
               type="button"
               disabled={busyAction}
               onClick={() => {
-                executeDeleteBookmarks(Array.from(selectedIds)).catch(() => undefined);
+                setConfirmModal({
+                  kind: 'delete-selected',
+                  bookmarkIds: Array.from(selectedIds),
+                });
               }}
               style={{ backgroundColor: 'var(--bsb-danger)', color: '#fff' }}
               className="bsb-btn h-8.5 px-4 rounded-xl text-[12.5px] font-medium inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-40"
@@ -784,12 +806,14 @@ export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkH
             <div className="font-semibold text-[15px]">
               {retainedModal.kind === 'clean-dead'
                 ? dict.healthConfirmCleanDeadTitle(retainedModal.bookmarkIds.length)
-                : dict.healthConfirmReplaceTitle(retainedModal.targets.length)}
+                : retainedModal.kind === 'delete-selected'
+                  ? dict.healthConfirmDeleteSelectedTitle(retainedModal.bookmarkIds.length)
+                  : dict.healthConfirmReplaceTitle(retainedModal.targets.length)}
             </div>
             <div className="text-[12.5px] text-[var(--bsb-muted)] leading-relaxed">
-              {retainedModal.kind === 'clean-dead'
-                ? dict.healthConfirmCleanDeadDesc
-                : dict.healthConfirmReplaceDesc}
+              {retainedModal.kind === 'replace-redirected'
+                ? dict.healthConfirmReplaceDesc
+                : dict.healthConfirmCleanDeadDesc}
             </div>
             <div className="flex justify-end gap-2 pt-1">
               <button
@@ -807,8 +831,10 @@ export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkH
                 }}
                 style={{
                   backgroundColor:
-                    retainedModal.kind === 'clean-dead' ? 'var(--bsb-danger)' : 'var(--bsb-accent)',
-                  color: retainedModal.kind === 'clean-dead' ? '#fff' : 'var(--bsb-accent-fg)',
+                    retainedModal.kind !== 'replace-redirected'
+                      ? 'var(--bsb-danger)'
+                      : 'var(--bsb-accent)',
+                  color: retainedModal.kind !== 'replace-redirected' ? '#fff' : 'var(--bsb-accent-fg)',
                 }}
                 className="bsb-btn h-9 px-4 rounded-xl text-[12.5px] font-medium cursor-pointer"
               >
@@ -818,6 +844,29 @@ export function LinkHealthView({ roots, privacyMasks, locale, onRefresh }: LinkH
           </div>
         </div>
       ) : null}
+
+      {/* Single-Row Bookmark Delete Confirmation Modal */}
+      <DeleteConfirmModal
+        target={
+          deleteConfirmBookmark
+            ? {
+                kind: 'bookmark',
+                title: deleteConfirmBookmark.title,
+                subtitle: deleteConfirmBookmark.url,
+              }
+            : null
+        }
+        locale={locale}
+        onConfirm={async () => {
+          const target = deleteConfirmBookmark;
+          if (!target) {
+            return;
+          }
+          setDeleteConfirmBookmark(null);
+          await executeDeleteBookmarks([target.id]);
+        }}
+        onCancel={() => setDeleteConfirmBookmark(null)}
+      />
     </div>
   );
 }

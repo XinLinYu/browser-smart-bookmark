@@ -43,6 +43,23 @@ const ZH_CN = {
     bookmarkCount > 0
       ? `已删除文件夹「${title}」（含 ${bookmarkCount} 条书签）`
       : `已删除文件夹「${title}」`,
+  deleteBookmarkConfirmTitle: '确认删除这条书签？',
+  deleteBookmarkConfirmDesc: '删除前会自动保存撤回快照，可随时恢复。',
+  deleteFolderConfirmTitle: '确认删除这个文件夹？',
+  deleteFolderConfirmDesc: '将同时移除文件夹内的所有书签与子文件夹，删除前会自动保存撤回快照。',
+  deleteFolderConfirmDescCounts: (bookmarkCount: number, subfolderCount: number) => {
+    if (bookmarkCount > 0 && subfolderCount > 0) {
+      return `包含 ${bookmarkCount} 条书签与 ${subfolderCount} 个子文件夹，删除前会自动保存撤回快照。`;
+    }
+    if (bookmarkCount > 0) {
+      return `包含 ${bookmarkCount} 条书签，删除前会自动保存撤回快照。`;
+    }
+    if (subfolderCount > 0) {
+      return `包含 ${subfolderCount} 个空子文件夹，删除前会自动保存撤回快照。`;
+    }
+    return '该文件夹当前为空，删除前会自动保存撤回快照。';
+  },
+  deleteConfirmBtn: '确认删除',
   ctxMarkPrivacy: '标记隐私',
   ctxUnmarkPrivacy: '取消隐私伪装',
   ctxRenamePrivacy: '修改伪装名称',
@@ -236,6 +253,7 @@ const ZH_CN = {
   healthActionUnignore: '取消忽略',
   healthIgnoredTag: '已忽略重定向',
   healthConfirmCleanDeadTitle: (n: number) => `确认清理全部 ${n} 条失效书签？`,
+  healthConfirmDeleteSelectedTitle: (n: number) => `确认删除选中的 ${n} 条书签？`,
   healthConfirmCleanDeadDesc: '删除前自动写入撤回快照，可随时一键恢复。',
   healthConfirmReplaceTitle: (n: number) => `确认替换 ${n} 条重定向书签？`,
   healthConfirmReplaceDesc: '更新为目标网址、合并同文件夹重复项并迁移访问统计，同时保留撤回快照。',
@@ -382,6 +400,26 @@ const EN: Dictionary = {
     bookmarkCount > 0
       ? `Deleted folder "${title}" (${bookmarkCount} bookmarks)`
       : `Deleted folder "${title}"`,
+  deleteBookmarkConfirmTitle: 'Delete this bookmark?',
+  deleteBookmarkConfirmDesc: 'An undo snapshot is saved automatically so you can restore it anytime.',
+  deleteFolderConfirmTitle: 'Delete this folder?',
+  deleteFolderConfirmDesc: 'All bookmarks and subfolders inside will be removed. An undo snapshot is saved automatically.',
+  deleteFolderConfirmDescCounts: (bookmarkCount: number, subfolderCount: number) => {
+    const bmLabel = bookmarkCount === 1 ? '1 bookmark' : `${bookmarkCount} bookmarks`;
+    const subLabel = subfolderCount === 1 ? '1 subfolder' : `${subfolderCount} subfolders`;
+    if (bookmarkCount > 0 && subfolderCount > 0) {
+      return `Contains ${bmLabel} and ${subLabel}. An undo snapshot is saved automatically.`;
+    }
+    if (bookmarkCount > 0) {
+      return `Contains ${bmLabel}. An undo snapshot is saved automatically.`;
+    }
+    if (subfolderCount > 0) {
+      const emptySubLabel = subfolderCount === 1 ? '1 empty subfolder' : `${subfolderCount} empty subfolders`;
+      return `Contains ${emptySubLabel}. An undo snapshot is saved automatically.`;
+    }
+    return 'This folder is empty. An undo snapshot is saved automatically.';
+  },
+  deleteConfirmBtn: 'Delete',
   ctxMarkPrivacy: 'Mark as private',
   ctxUnmarkPrivacy: 'Remove privacy mask',
   ctxRenamePrivacy: 'Rename disguise',
@@ -575,6 +613,8 @@ const EN: Dictionary = {
   healthActionUnignore: 'Unignore',
   healthIgnoredTag: 'Ignored redirect',
   healthConfirmCleanDeadTitle: (n: number) => `Remove all ${n} dead bookmarks?`,
+  healthConfirmDeleteSelectedTitle: (n: number) =>
+    n === 1 ? 'Remove 1 selected bookmark?' : `Remove ${n} selected bookmarks?`,
   healthConfirmCleanDeadDesc: 'A TrashSnapshot is saved automatically before removal.',
   healthConfirmReplaceTitle: (n: number) => `Replace ${n} redirected bookmarks?`,
   healthConfirmReplaceDesc: 'Updates target URLs, merges same-folder duplicates, migrates stats, and saves an undo snapshot.',

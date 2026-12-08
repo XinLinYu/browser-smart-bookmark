@@ -53,6 +53,7 @@ import {
   verifyPrivacyPassword,
 } from '../../infra/privacy';
 import { BookmarkIcon } from '../BookmarkIcon';
+import { DeleteConfirmModal, type DeleteConfirmTarget } from '../DeleteConfirmModal';
 import {
   type DragPayload,
   type DropHintState,
@@ -80,6 +81,27 @@ interface LibraryViewProps {
 interface PrivacyModalState {
   readonly mode: PrivacyAuthModalMode;
   readonly bookmark: Bookmark;
+}
+
+type DeleteConfirmState =
+  | { readonly kind: 'bookmark'; readonly bookmark: Bookmark }
+  | { readonly kind: 'folder'; readonly folder: Folder };
+
+function countFolderContents(folder: Folder): { bookmarks: number; subfolders: number } {
+  let bookmarks = 0;
+  let subfolders = 0;
+  const walk = (nodes: readonly BookmarkTreeNode[]) => {
+    for (const child of nodes) {
+      if (child.kind === 'folder') {
+        subfolders += 1;
+        walk(child.children);
+        continue;
+      }
+      bookmarks += 1;
+    }
+  };
+  walk(folder.children);
+  return { bookmarks, subfolders };
 }
 
 function formatDate(ts: number): string {
@@ -111,6 +133,7 @@ export function LibraryView({
   const [query, setQuery] = useState(initialQuery);
   const [editing, setEditing] = useState<{ id: string; title: string; url: string } | null>(null);
   const [privacyModal, setPrivacyModal] = useState<PrivacyModalState | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirmState | null>(null);
   const [platformPinAvailable, setPlatformPinAvailable] = useState(false);
   const [inlineRename, setInlineRename] = useState<InlineRenameState | null>(null);
   const [dragItem, setDragItem] = useState<DragPayload | null>(null);
@@ -287,6 +310,40 @@ export function LibraryView({
         return next;
       });
     }
+  };
+
+  const deleteConfirmTarget = useMemo<DeleteConfirmTarget | null>(() => {
+    if (!deleteConfirm) {
+      return null;
+    }
+    if (deleteConfirm.kind === 'folder') {
+      const counts = countFolderContents(deleteConfirm.folder);
+      return {
+        kind: 'folder',
+        title: deleteConfirm.folder.title,
+        bookmarkCount: counts.bookmarks,
+        subfolderCount: counts.subfolders,
+      };
+    }
+    const mask = privacy.masks[deleteConfirm.bookmark.canonicalUrl];
+    return {
+      kind: 'bookmark',
+      title: mask ? mask.aliasTitle : deleteConfirm.bookmark.title,
+      ...(mask ? {} : { subtitle: deleteConfirm.bookmark.url }),
+    };
+  }, [deleteConfirm, privacy.masks]);
+
+  const handleConfirmDelete = async () => {
+    const target = deleteConfirm;
+    if (!target) {
+      return;
+    }
+    setDeleteConfirm(null);
+    if (target.kind === 'folder') {
+      await handleDeleteFolder(target.folder);
+      return;
+    }
+    await handleDelete(target.bookmark.id);
   };
 
   const handleRefreshFirefoxFavicons = async () => {
@@ -674,7 +731,7 @@ export function LibraryView({
                     onMouseDown={(e) => e.stopPropagation()}
                     onClick={(e) => {
                       e.stopPropagation();
-                      handleDeleteFolder(folder).catch(() => undefined);
+                      setDeleteConfirm({ kind: 'folder', folder });
                     }}
                     className="bsb-btn p-0.5 rounded text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
                   >
@@ -911,7 +968,7 @@ export function LibraryView({
                           <button
                             type="button"
                             title={dict.ctxDelete}
-                            onClick={() => handleDelete(entry.bookmark.id)}
+                            onClick={() => setDeleteConfirm({ kind: 'bookmark', bookmark: entry.bookmark })}
                             className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
                           >
                             <Trash2 size={13} />
@@ -1038,7 +1095,7 @@ export function LibraryView({
                                   onMouseDown={(e) => e.stopPropagation()}
                                   onClick={(e) => {
                                     e.stopPropagation();
-                                    handleDeleteFolder(node).catch(() => undefined);
+                                    setDeleteConfirm({ kind: 'folder', folder: node });
                                   }}
                                   className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
                                 >
@@ -1221,7 +1278,7 @@ export function LibraryView({
                         <button
                           type="button"
                           title={dict.ctxDelete}
-                          onClick={() => handleDelete(node.id)}
+                          onClick={() => setDeleteConfirm({ kind: 'bookmark', bookmark: node })}
                           className="bsb-btn p-1 rounded-md text-[var(--bsb-muted)] hover:text-[var(--bsb-danger)] hover:bg-[var(--bsb-danger-soft)] cursor-pointer"
                         >
                           <Trash2 size={13} />
@@ -1311,6 +1368,14 @@ export function LibraryView({
         onVerifyPassword={handleVerifyPrivacyPassword}
         onTriggerSystemPin={handleTriggerSystemPin}
         onClose={() => setPrivacyModal(null)}
+      />
+
+      {/* Delete Confirmation Modal */}
+      <DeleteConfirmModal
+        target={deleteConfirmTarget}
+        locale={preferences.locale}
+        onConfirm={handleConfirmDelete}
+        onCancel={() => setDeleteConfirm(null)}
       />
     </div>
   );

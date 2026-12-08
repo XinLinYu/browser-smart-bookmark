@@ -4,5 +4,8 @@
   },
   "extDescription": {
     "message": "本地优先的桌面贴顶多列书签增强扩展，支持访问统计、BYOK 智能整理与跨浏览器迁移。"
+  },
+  "cmdToggleTopbar": {
+    "message": "在网页开关贴顶书签栏，或在受限页直接打开工作台"
   }
 }

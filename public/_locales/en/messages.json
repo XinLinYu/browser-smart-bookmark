@@ -4,5 +4,8 @@
   },
   "extDescription": {
     "message": "Local-first multi-column TopBar bookmark enhancer with visit stats, BYOK AI curation, and cross-browser transfer."
+  },
+  "cmdToggleTopbar": {
+    "message": "Toggle TopBar on webpages or open Workbench on restricted pages"
   }
 }

@@ -47,6 +47,9 @@ export default defineConfig({
   vite: () => ({
     plugins: [tailwindcss(), shadowDomTailwindFix()],
   }),
+  zip: {
+    excludeSources: ['docs/**', 'scripts/**'],
+  },
   manifest: ({ browser }) => {
     const isFirefox = browser === 'firefox';
     const permissions = isFirefox
@@ -54,9 +57,10 @@ export default defineConfig({
       : ['bookmarks', 'storage', 'activeTab', 'favicon', 'scripting'];
 
     return {
-      name: 'Browser Smart Bookmark',
-      description: 'Local-first multi-column TopBar bookmark enhancer with visit stats, BYOK AI curation, and cross-browser transfer.',
+      name: '__MSG_extName__',
+      description: '__MSG_extDescription__',
       default_locale: 'en',
+      homepage_url: 'https://github.com/XinLinYu/browser-smart-bookmark',
       icons: {
         16: 'icon/16.png',
         32: 'icon/32.png',
@@ -74,14 +78,14 @@ export default defineConfig({
             default: 'Alt+B',
             mac: 'Alt+B',
           },
-          description: 'Toggle TopBar on webpages or open Workbench on restricted pages',
+          description: '__MSG_cmdToggleTopbar__',
         },
       },
       ...(isFirefox
         ? {
             browser_specific_settings: {
               gecko: {
-                id: 'browser-smart-bookmark@local.opensource',
+                id: 'browser-smart-bookmark@xinlinyu.github.io',
                 strict_min_version: '128.0',
                 data_collection_permissions: {
                   required: ['none'],

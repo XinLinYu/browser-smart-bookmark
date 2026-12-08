@@ -1,0 +1,5 @@
+{
+  "version": {
+    "approval_notes": "Build Environment: Node.js 22 LTS + npm (Linux / macOS / Windows).\n\nReproduction Steps from the attached sources archive:\n1. Extract the sources archive.\n2. Run `npm ci`\n3. Run `npm run build:firefox`\n4. The built extension files are generated in `.output/firefox-mv3/` and match the submitted Firefox XPI/ZIP bundle.\n\nPrivacy & Network Behavior Notes:\n- 100% local-first: zero developer servers, zero analytics, zero telemetry.\n- `host_permissions` (`http://*/*`, `https://*/*`) are requested at runtime by the user via `browser.permissions.request` for: (1) mounting the Shadow DOM TopBar bookmark overlay on webpages, (2) user-initiated dead-link checks, (3) direct `/favicon.ico` fetches from bookmarked origins (no third-party favicon proxy), and (4) user-initiated BYOK AI requests to the user's own configured LLM endpoint (or local Ollama)."
+  }
+}

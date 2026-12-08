@@ -1,0 +1,210 @@
+name: Release & Publish Stores
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Target stores to publish'
+        type: choice
+        default: all
+        options:
+          - all
+          - chrome
+          - edge
+          - firefox
+          - github-only
+      dry_run:
+        description: 'Verify store authentication only (do not upload or submit)'
+        type: boolean
+        default: false
+      skip_submit_review:
+        description: 'Upload package as draft without submitting for review'
+        type: boolean
+        default: false
+      create_github_release:
+        description: 'Create or update GitHub Release with build ZIPs'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build & Publish
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Read package version & verify tag
+        id: meta
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "chrome_zip=.output/browser-smart-bookmark-${VERSION}-chrome.zip" >> "$GITHUB_OUTPUT"
+          echo "firefox_zip=.output/browser-smart-bookmark-${VERSION}-firefox.zip" >> "$GITHUB_OUTPUT"
+          echo "sources_zip=.output/browser-smart-bookmark-${VERSION}-sources.zip" >> "$GITHUB_OUTPUT"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            EXPECTED_TAG="v${VERSION}"
+            if [[ "${GITHUB_REF_NAME}" != "${EXPECTED_TAG}" ]]; then
+              echo "::error::Git tag (${GITHUB_REF_NAME}) does not match package.json version (${EXPECTED_TAG})."
+              exit 1
+            fi
+          fi
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build & zip Chrome / Edge and Firefox bundles
+        run: |
+          npm run zip
+          npm run zip:firefox
+          ls -lh .output/*.zip
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundles-v${{ steps.meta.outputs.version }}
+          path: |
+            ${{ steps.meta.outputs.chrome_zip }}
+            ${{ steps.meta.outputs.firefox_zip }}
+            ${{ steps.meta.outputs.sources_zip }}
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.create_github_release == true }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: v${{ steps.meta.outputs.version }}
+          CHROME_ZIP: ${{ steps.meta.outputs.chrome_zip }}
+          FIREFOX_ZIP: ${{ steps.meta.outputs.firefox_zip }}
+          SOURCES_ZIP: ${{ steps.meta.outputs.sources_zip }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" "$CHROME_ZIP" "$FIREFOX_ZIP" "$SOURCES_ZIP" --clobber
+          else
+            gh release create "$TAG_NAME" "$CHROME_ZIP" "$FIREFOX_ZIP" "$SOURCES_ZIP" \
+              --title "Browser Smart Bookmark ${TAG_NAME}" \
+              --generate-notes
+          fi
+
+      - name: Submit to Chrome Web Store (API v2)
+        id: chrome
+        if: ${{ github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'chrome' }}
+        env:
+          CHROME_API_VERSION: v2
+          CHROME_ZIP: ${{ steps.meta.outputs.chrome_zip }}
+          CHROME_PUBLISHER_ID: ${{ secrets.CHROME_PUBLISHER_ID }}
+          CHROME_EXTENSION_ID: ${{ secrets.CHROME_EXTENSION_ID }}
+          CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL: ${{ secrets.CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL }}
+          CHROME_SERVICE_ACCOUNT_PRIVATE_KEY: ${{ secrets.CHROME_SERVICE_ACCOUNT_PRIVATE_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          CHROME_SKIP_SUBMIT_REVIEW: ${{ inputs.skip_submit_review || false }}
+        run: |
+          if [[ -z "${CHROME_PUBLISHER_ID}" || -z "${CHROME_EXTENSION_ID}" || -z "${CHROME_SERVICE_ACCOUNT_CLIENT_EMAIL}" || -z "${CHROME_SERVICE_ACCOUNT_PRIVATE_KEY}" ]]; then
+            echo "::notice::Skipping Chrome Web Store: one or more CHROME_* secrets are not configured."
+            echo "status=Skipped (secrets not configured)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CHROME_SERVICE_ACCOUNT_PRIVATE_KEY="${CHROME_SERVICE_ACCOUNT_PRIVATE_KEY//\\n/$'\n'}"
+          export CHROME_SERVICE_ACCOUNT_PRIVATE_KEY
+
+          npx wxt submit
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "status=Dry-run passed" >> "$GITHUB_OUTPUT"
+          elif [[ "${CHROME_SKIP_SUBMIT_REVIEW}" == "true" ]]; then
+            echo "status=Uploaded (draft)" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=Submitted for review" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Submit to Microsoft Edge Add-ons (API v1.1)
+        id: edge
+        if: ${{ github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'edge' }}
+        env:
+          EDGE_ZIP: ${{ steps.meta.outputs.chrome_zip }}
+          EDGE_PRODUCT_ID: ${{ secrets.EDGE_PRODUCT_ID }}
+          EDGE_CLIENT_ID: ${{ secrets.EDGE_CLIENT_ID }}
+          EDGE_API_KEY: ${{ secrets.EDGE_API_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          EDGE_SKIP_SUBMIT_REVIEW: ${{ inputs.skip_submit_review || false }}
+        run: |
+          if [[ -z "${EDGE_PRODUCT_ID}" || -z "${EDGE_CLIENT_ID}" || -z "${EDGE_API_KEY}" ]]; then
+            echo "::notice::Skipping Microsoft Edge Add-ons: one or more EDGE_* secrets are not configured."
+            echo "status=Skipped (secrets not configured)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          npx wxt submit
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "status=Dry-run passed" >> "$GITHUB_OUTPUT"
+          elif [[ "${EDGE_SKIP_SUBMIT_REVIEW}" == "true" ]]; then
+            echo "status=Uploaded (draft)" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=Submitted for review" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Submit to Firefox Add-ons (AMO)
+        id: firefox
+        if: ${{ github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'firefox' }}
+        env:
+          FIREFOX_EXTENSION_ID: browser-smart-bookmark@xinlinyu.github.io
+          FIREFOX_ZIP: ${{ steps.meta.outputs.firefox_zip }}
+          FIREFOX_SOURCES_ZIP: ${{ steps.meta.outputs.sources_zip }}
+          FIREFOX_AMO_METADATA_FILE: docs/store/amo-metadata.json
+          FIREFOX_CHANNEL: listed
+          FIREFOX_COMPATIBILITY: firefox
+          FIREFOX_JWT_ISSUER: ${{ secrets.FIREFOX_JWT_ISSUER }}
+          FIREFOX_JWT_SECRET: ${{ secrets.FIREFOX_JWT_SECRET }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          FIREFOX_SKIP_SUBMIT_REVIEW: ${{ inputs.skip_submit_review || false }}
+        run: |
+          if [[ -z "${FIREFOX_JWT_ISSUER}" || -z "${FIREFOX_JWT_SECRET}" ]]; then
+            echo "::notice::Skipping Firefox AMO: FIREFOX_JWT_ISSUER or FIREFOX_JWT_SECRET is not configured."
+            echo "status=Skipped (secrets not configured)" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          npx wxt submit
+          if [[ "${DRY_RUN}" == "true" ]]; then
+            echo "status=Dry-run passed" >> "$GITHUB_OUTPUT"
+          elif [[ "${FIREFOX_SKIP_SUBMIT_REVIEW}" == "true" ]]; then
+            echo "status=Uploaded (draft)" >> "$GITHUB_OUTPUT"
+          else
+            echo "status=Submitted for review" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write release summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "## Browser Smart Bookmark v${{ steps.meta.outputs.version }}"
+            echo ""
+            echo "| Store | Status |"
+            echo "| :--- | :--- |"
+            echo "| Chrome Web Store | ${{ steps.chrome.outputs.status || 'Not targeted' }} |"
+            echo "| Microsoft Edge Add-ons | ${{ steps.edge.outputs.status || 'Not targeted' }} |"
+            echo "| Firefox Add-ons (AMO) | ${{ steps.firefox.outputs.status || 'Not targeted' }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
